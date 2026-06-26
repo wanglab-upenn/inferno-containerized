@@ -1,0 +1,100 @@
+# pipeline/Dockerfile.advanced — inferno-advanced image (GTEx colocalization chain).
+# Layers on the FROZEN Phase-1 base; the base and inferno-website:dev are never rebuilt.
+FROM inferno-pipeline:dev
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    CRAN_REPO=https://packagemanager.posit.co/cran/__linux__/bionic/2020-04-23
+
+# libglpk-dev: transitive build dep of igraph -> WebGestaltR (avoids a source-build failure).
+RUN apt-get update && apt-get install -y --no-install-recommends libglpk-dev && \
+    rm -rf /var/lib/apt/lists/*
+
+# Advanced R packages (coloc 3.x, WebGestaltR) from the same pinned snapshot as the base.
+COPY install-advanced-r-packages.R /tmp/
+RUN Rscript /tmp/install-advanced-r-packages.R
+
+# --- fix two real bugs in the vendored INFERNO.py advanced-dispatch (advanced image only) ---
+# (1) lncRNA threshold passing used `+=` on string config values, which extends a list
+#     char-by-char and breaks the wrapper arg count -> switch to .append().
+# (2) pathway dispatch had a missing comma ("Rscript" "./src/...") concatenating two tokens.
+RUN cd /opt/inferno/code/INFERNO && \
+    sed -i \
+      -e 's/lncRNA_arguments += config_vars\["PEARSON_THRESH"\]/lncRNA_arguments.append(config_vars["PEARSON_THRESH"])/' \
+      -e 's/lncRNA_arguments += config_vars\["SPEARMAN_THRESH"\]/lncRNA_arguments.append(config_vars["SPEARMAN_THRESH"])/' \
+      -e 's/lncRNA_arguments += config_vars\["NUM_PCS"\]/lncRNA_arguments.append(config_vars["NUM_PCS"])/' \
+      -e 's/lncRNA_arguments += config_vars\["COR_THRESH"\]/lncRNA_arguments.append(config_vars["COR_THRESH"])/' \
+      -e 's/\["Rscript" "\.\/src\/webgestalt_pathway_analysis\.R"/["Rscript", ".\/src\/webgestalt_pathway_analysis.R"/g' \
+      INFERNO.py && \
+    grep -q 'lncRNA_arguments.append(config_vars\["PEARSON_THRESH"\])' INFERNO.py && \
+    grep -q 'lncRNA_arguments.append(config_vars\["COR_THRESH"\])' INFERNO.py && \
+    grep -q '"Rscript", "\./src/webgestalt_pathway_analysis\.R"' INFERNO.py && \
+    ! grep -q 'lncRNA_arguments += config_vars' INFERNO.py && \
+    ! grep -q '"Rscript" "\./src/webgestalt' INFERNO.py && \
+    python -c "import ast; ast.parse(open('INFERNO.py').read()); print('INFERNO.py parses after fixes')"
+
+# --- fix shell-portability bugs in the COLOC/lncRNA wrappers (advanced image only) ---
+# The vendored wrappers are #!/bin/sh but use the bashism `[ $# == N ]`; Ubuntu's /bin/sh is dash,
+# which rejects `==` so every arg-count branch fails and COLOC/lncRNA never run. And
+# gtex_lncRNA_corr_bash_wrapper.sh ships without +x, so INFERNO.py's subprocess.call([...]) (direct
+# exec, no shell) dies with EACCES. Switch both to bash and make them executable.
+RUN cd /opt/inferno/code/INFERNO/bsub_wrappers && \
+    sed -i '1s|^#!/bin/sh|#!/bin/bash|' gtex_coloc_bsub_wrapper.sh gtex_lncRNA_corr_bash_wrapper.sh && \
+    chmod +x gtex_coloc_bsub_wrapper.sh gtex_lncRNA_corr_bash_wrapper.sh && \
+    head -1 gtex_coloc_bsub_wrapper.sh | grep -qx '#!/bin/bash' && \
+    head -1 gtex_lncRNA_corr_bash_wrapper.sh | grep -qx '#!/bin/bash' && \
+    test -x gtex_coloc_bsub_wrapper.sh && test -x gtex_lncRNA_corr_bash_wrapper.sh && \
+    echo "wrappers fixed: bash shebang + executable"
+
+# --- corrected + parallelized COLOC/lncRNA R scripts (advanced image only) ---
+# The vendored advanced R scripts in this snapshot are syntactically broken (the published oracle
+# came from a version we don't have) AND single-threaded. The committed vendored copies now carry:
+#   COLOC : `if(locuszoom="NONE")` -> `==`; and the compute is parallelized over (chromosome,
+#           tissue) tasks: a serial per-chr context pre-pass (GWAS reads only, no GTEx
+#           decompression) then parallel::mclapply (mc.cores=$COLOC_CORES, default 12) over the
+#           expand.grid(chr, tissue) cartesian product, so chr6's tissue-tasks spread across cores
+#           instead of one serial chr6 worker being the long pole. The compute loop has no
+#           shared-file writes (summary_file is only appended in the serial assembly that runs after
+#           the loop), and tasks write disjoint output paths, so parallel output is identical to serial.
+#   lncRNA: two top-level `}<newline>else if(...)` joined to `} else if(...)`.
+#   pathway: removed a 94-line verbatim-duplicate cross-tissue block (a copy of L280-373) whose
+#            dangling `}` broke parsing; also drops the redundant WebGestaltR re-run.
+# All three verified to parse() cleanly under R 3.6.3. NOTE: the pathway step is OPTIONAL and
+# currently cannot execute against the live WebGestalt API -- the pinned WebGestaltR 0.4.3 fails ID
+# mapping ("Organism is missing"). The corrected script ships so the capability is correct + available
+# (--run_pathway_analysis), but running it needs a newer WebGestaltR or offline GMT mode (see README).
+COPY vendor/inferno-code/src/gtex_gwas_colocalization_analysis.R /opt/inferno/code/INFERNO/src/gtex_gwas_colocalization_analysis.R
+COPY vendor/inferno-code/src/lncRNA_gtex_correlation.R /opt/inferno/code/INFERNO/src/lncRNA_gtex_correlation.R
+COPY vendor/inferno-code/src/webgestalt_pathway_analysis.R /opt/inferno/code/INFERNO/src/webgestalt_pathway_analysis.R
+RUN cd /opt/inferno/code/INFERNO/src && \
+    Rscript -e 'parse("gtex_gwas_colocalization_analysis.R"); parse("lncRNA_gtex_correlation.R"); parse("webgestalt_pathway_analysis.R"); cat("ADVANCED R SCRIPTS PARSE OK\n")' && \
+    grep -q 'expand.grid(chr=names(chr_ctx)' gtex_gwas_colocalization_analysis.R && echo "COLOC parallelized (chr,tissue)"
+
+# Annotation-pipeline parallelism (Increment 1): the parallelized annotation files (per-source
+# multiprocessing fan-out in expand_and_annotate_snps.py + the mclapply wave in
+# Rscript_run_full_analysis.R). The PREBUILT base image (inferno-pipeline:dev) carries the OLD serial
+# copies (it bulk-`COPY vendor/inferno-code/`s the whole tree) and we do NOT rebuild it — so we override
+# just these two files here, on top of the unchanged base, plus a build-time compile/parse check. (A base
+# rebuild from this branch would also pick them up; serial-by-default at COLOC_CORES=1, so safe either
+# way.) Outputs are gated byte-exact by profiling/annot-equiv-check.sh.
+COPY vendor/inferno-code/src/expand_and_annotate_snps.py /opt/inferno/code/INFERNO/src/expand_and_annotate_snps.py
+COPY vendor/inferno-code/analysis_scripts/Rscript_run_full_analysis.R /opt/inferno/code/INFERNO/analysis_scripts/Rscript_run_full_analysis.R
+COPY vendor/inferno-code/analysis_scripts/analyze_roadmap_chromhmm_function.R /opt/inferno/code/INFERNO/analysis_scripts/analyze_roadmap_chromhmm_function.R
+RUN cd /opt/inferno/code/INFERNO && \
+    python -c "import py_compile; py_compile.compile('src/expand_and_annotate_snps.py', doraise=True); print('ANNOT PY COMPILE OK')" && \
+    Rscript -e 'parse("analysis_scripts/Rscript_run_full_analysis.R"); parse("analysis_scripts/analyze_roadmap_chromhmm_function.R"); cat("ANNOT R PARSE OK\n")'
+
+# --- make /bin/sh -> bash (advanced image only) ---
+# INFERNO's COLOC/lncRNA R scripts call read.table(pipe("awk -F$'\t' ...")). R's pipe() runs the
+# command via /bin/sh, which on Ubuntu is dash. dash does NOT support the bash ANSI-C quote $'\t',
+# so the awk field separator is mangled and EVERY per-chromosome GWAS extraction and the gencode
+# read return 0 rows -> COLOC finds no colocalizations, lncRNA can't read the gencode GTF. Verified:
+# under dash the coloc awk matches 0 rows, under bash 804946. The original code assumed sh=bash.
+RUN ln -sf /bin/bash /bin/sh && [ "$(readlink -f /bin/sh)" = "/bin/bash" ] && echo "sh -> bash"
+
+# Extended config template (now carries the advanced block) + advanced entrypoint.
+COPY config.template.cfg /opt/inferno/config.template.cfg
+COPY entrypoint-advanced.sh /opt/inferno/entrypoint-advanced.sh
+RUN chmod +x /opt/inferno/entrypoint-advanced.sh
+
+ENV INFERNO_DATA=/data
+ENTRYPOINT ["/opt/inferno/entrypoint-advanced.sh"]

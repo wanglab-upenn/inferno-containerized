@@ -1,0 +1,94 @@
+=== COLOC data-plane read benchmark — 2026-06-14T14:41:14Z ===
+file: /mnt/ssd1/inferno/data/advanced/GTEx_v6p_all_data/Whole_Blood/Whole_Blood_Analysis.v6p.all_snpgene_pairs.chr1.txt.gz  (286M)
+chr1 IBD windows: 9 (±1000000); sparse=1:7022197-9022197
+
+-- one-time re-encode --
+TABIX_ENCODE_S=135 TABIX_SIZE=339069942
+PARQUET_ENCODE_S=7 PARQUET_SIZE=95553895
+ORIGINAL_GZ_SIZE=299382532
+
+>>> correctness gate on sparse window 1:7022197-9022197 (all strategies must return identical (gene,variant) pairs)
+CORRECTNESS OK: 3 strategies identical on 137325 (gene,variant) pairs
+
+strategy	workload	cold_s	warm_s	rss_mb	rows
+tier0	sparse	27.738	27.494	3791	137325
+tabix	sparse	0.233	0.178	102	137325
+parquet	sparse	2	0.23	52	NA
+tier0	dense	31.952	29.773	4300	1447588
+tabix	dense	2.259	2.358	266	1447588
+parquet	dense	2.35	0.32	308	NA
+
+================================================================================
+FINDINGS & RECOMMENDATION
+================================================================================
+Verdict: GO. Both range-indexed strategies beat the Tier-0 whole-file read by
+an order of magnitude on BOTH workloads AND use 15-70x less memory. Productionize
+tabix as Tier-1 (in-image, zero new dependency); treat Parquet as a Tier-2
+follow-up contingent on putting DuckDB in the image and re-benchmarking fairly.
+
+Read latency (cold cache — the metric that matters; Tier-0.6 proved this phase
+is cold-bound at scale):
+  sparse (1 IBD locus):  tier0 27.7s | tabix 0.23s (119x) | parquet 2.0s (13.9x)
+  dense  (9 chr1 loci):  tier0 32.0s | tabix 2.26s (14.1x)| parquet 2.35s (13.6x)
+
+  - tier0 cold == warm (27.7~27.5; 32~30): its cost is zcat+fread CPU
+    (decompress + parse 15.2M rows), NOT disk IO, so dropping the page cache
+    barely moves it. That cost is IRREDUCIBLE per read and paid in full even
+    when a query touches a tiny slice of the chromosome.
+  - The dense result is the important one: it mirrors how Tier-0 actually runs
+    in production (read each (chr,tissue) file ONCE, serve all of that
+    chromosome's regions from memory). Even with that amortization, tier0 loses
+    14x — because the IBD example touches only 9 windows out of 15.2M rows, so
+    99%+ of the whole-file read is wasted. Range queries win whenever the query
+    set is sparse relative to the file, which is the normal case for a GWAS
+    tag-SNP locus scan.
+
+Peak RSS (the real production lever — caps how high COLOC_CORES can go, since
+COLOC is mclapply-parallel across (chr,tissue) and memory-bound on core count):
+  tier0 3.8-4.3 GB  |  tabix 0.10-0.27 GB  |  parquet 0.05-0.31 GB
+  => 15-70x less resident memory. At ~4 GB/worker, tier0 is the binding
+     constraint on parallelism; a 100-300 MB footprint would allow many more
+     concurrent workers — plausibly a larger end-to-end pipeline win than the
+     per-read latency itself.
+
+One-time re-encode (per file; must run across the full ~104 GB corpus):
+  tabix:   135 s, 339 MB on disk (1.13x LARGER than the 299 MB .gz: +2 prepended
+           columns + bgzip's 64KB-block framing compresses slightly worse + .tbi)
+  parquet:   7 s,  95 MB on disk (0.32x — 3.1x SMALLER: column-pruned to the 4
+           columns COLOC needs + zstd). 19x faster to build than tabix.
+  Across 104 GB this is material: tabix re-encode is slow and grows the corpus;
+  Parquet is fast to build and would shrink the corpus to ~33 GB.
+
+Recommendation, ranked:
+  1. Tier-1 = tabix, do it. bgzip+tabix are ALREADY in inferno-advanced:dev
+     (zero new dependency, no base-image change — respects the keep-base-image-
+     unchanged constraint). 119x sparse / 14x dense / 37x less RSS, fully in the
+     production R read path. The only cost is the one-time re-encode (slow, but
+     one-time and parallelizable) and +13% disk. This is the low-risk, high-
+     reward migration. A follow-up writing-plans cycle should design: re-encode
+     all (chr,tissue) files, swap the COLOC read from fread(zcat) to a tabix
+     range query per tag region, and re-validate bit-exact against the oracle.
+  2. Tier-2 = Parquet, promising but gated. Competitive read (13.6-13.9x),
+     lowest sparse RSS (52 MB), 19x cheaper re-encode, and a 3x corpus shrink.
+     BUT: DuckDB is NOT in the image (this benchmark used the host CLI), so a
+     fair decision requires (a) adding duckdb/arrow to inferno-advanced (a base-
+     image change the team has been conservative about) and (b) re-running this
+     matrix in-image. If those are acceptable, Parquet is the better long-term
+     store; until then, tabix delivers most of the win with none of the
+     dependency risk.
+
+Caveats (scope of this spike):
+  - Single file, single tissue (chr1 Whole_Blood, among the largest — a good
+    upper bound on tier0's cost). A production decision should spot-check a
+    small file and a second tissue before committing to the full re-encode.
+  - Parquet ran via host duckdb v1.1.3 (R 3.6.3 in-image for tier0/tabix) —
+    apples-to-oranges runtime; flagged. parquet "rows=NA" because its timing
+    query is COUNT(*), not a row emit (wall-clock is still valid). The
+    correctness gate (above) is what proves all three return identical rows.
+  - Host duckdb is snap-confined and required `sudo snap connect
+    duckdb:removable-media` to read /mnt/ssd1 — a real wrinkle for any host-CLI
+    Parquet deployment (moot if duckdb goes in-image).
+  - Crossover exists: a GWAS whose tag SNPs densely tile a chromosome (covering
+    most of its rows) would erode the range-query advantage toward tier0's
+    amortized single read. The IBD example (9 chr1 tags) is firmly in the
+    range-query-wins regime, as are typical sparse tag-SNP sets.

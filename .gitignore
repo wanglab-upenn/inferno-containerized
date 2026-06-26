@@ -1,0 +1,16 @@
+# scratch: pulled source used for diffing/vendoring source-of-truth, not built from directly
+_analysis/
+
+# large data + build archives
+*.tar.gz
+*.tgz
+*.zip
+
+# OS / editor junk
+.DS_Store
+*~
+
+# annotation data is large and lives at /mnt/ssd1/inferno/data (outside the repo) — never commit it.
+# root-anchored so these never clobber nested vendored code dirs.
+/inferno-data/
+/data/

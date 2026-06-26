@@ -1,0 +1,12 @@
+diff --git a/analysis_scripts/count_annotation_overlaps.sh b/analysis_scripts/count_annotation_overlaps.sh
+index 366e7c3..1d5e856 100755
+--- a/analysis_scripts/count_annotation_overlaps.sh
++++ b/analysis_scripts/count_annotation_overlaps.sh
+@@ -1,6 +1,6 @@
+ #!/bin/bash
+ 
+-# set -x
++#set -x
+ 
+ ## count_annotation_overlaps.sh
+ ## alex amlie-wolf 05/04/2016
