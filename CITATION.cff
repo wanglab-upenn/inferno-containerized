@@ -1,0 +1,11 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it using the metadata below. Please also cite the INFERNO method paper (see the README)."
+title: "INFERNO — Containerized & Performance-Optimized"
+abstract: "Reproducible, version-pinned Docker images that run the INFERNO pipeline for annotating noncoding GWAS variants, with a byte-exact performance rebuild of the advanced (GTEx colocalization, lncRNA correlation) and annotation steps."
+type: software
+authors:
+  - family-names: Valladares
+    given-names: Otto
+repository-code: "https://github.com/wanglab-upenn/inferno-containerized"
+license: MIT
+doi: 10.5281/zenodo.20938407

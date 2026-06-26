@@ -1,5 +1,7 @@
 # INFERNO — Containerized & Performance-Optimized
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.20938407.svg)](https://doi.org/10.5281/zenodo.20938407)
+
 Reproducible, version-pinned Docker images that run the **INFERNO** pipeline — *INFERring
 the molecular mechanisms of NOncoding genetic variants* (Amlie-Wolf et al., *Nucleic Acids
 Research*, 2018) — for annotating noncoding GWAS variants and serving its website, with the
