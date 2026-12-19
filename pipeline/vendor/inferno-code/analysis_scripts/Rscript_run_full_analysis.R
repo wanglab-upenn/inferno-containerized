@@ -201,8 +201,17 @@ if(num_tags > 30) {
     default_gfx_height <- 10
 }
     
+## ---- INFERNO_PLOTS=on|off (default on) ---- same switch as the COLOC and lncRNA scripts.
+## off: draw no figures. Every figure here is a ggplot printed between make_graphic() and dev.off(), so
+## printing becomes a no-op and the device writes no file; the result tables are computed as usual.
+INFERNO_PLOTS <- tolower(Sys.getenv("INFERNO_PLOTS", unset="on")); if(!nzchar(INFERNO_PLOTS)) INFERNO_PLOTS <- "on"
+if(!(INFERNO_PLOTS %in% c("on","off")))
+    stop("INFERNO_PLOTS must be 'on' or 'off', got: '", INFERNO_PLOTS, "'")
+if(INFERNO_PLOTS == "off") print.ggplot <- plot.ggplot <- function(x, ...) invisible(x)
+
 make_graphic <- function(filename, width_ratio=1, height_ratio=1, type='png') {
 ## make_graphic <- function(filename, width_ratio=1, height_ratio=1, type='pdf') {
+    if(INFERNO_PLOTS == "off") { pdf(NULL); return(invisible()) }
     if(type=='pdf') {
         pdf(file=paste0(filename, ".pdf"), width=default_gfx_width*width_ratio, height=default_gfx_height*height_ratio, pointsize=12, onefile=FALSE)
     } else if(type=='png') {

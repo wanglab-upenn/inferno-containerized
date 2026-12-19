@@ -69,6 +69,12 @@ RUN cd /opt/inferno/code/INFERNO/src && \
     Rscript -e 'parse("gtex_gwas_colocalization_analysis.R"); parse("lncRNA_gtex_correlation.R"); parse("webgestalt_pathway_analysis.R"); cat("ADVANCED R SCRIPTS PARSE OK\n")' && \
     grep -q 'expand.grid(chr=names(chr_ctx)' gtex_gwas_colocalization_analysis.R && echo "COLOC parallelized (chr,tissue)"
 
+# Compiled pairwise Pearson correlation for the lncRNA step: same arithmetic as R's cor(use="pairwise"),
+# without recomputing every mean and variance per pair. The build fails unless it is bit-identical to cor().
+COPY vendor/inferno-code/src/pairwise_pearson.c vendor/inferno-code/src/pairwise_pearson_test.R /opt/inferno/code/INFERNO/src/
+RUN cd /opt/inferno/code/INFERNO/src && R CMD SHLIB pairwise_pearson.c && Rscript pairwise_pearson_test.R && \
+    rm -f pairwise_pearson.o && chmod 644 pairwise_pearson.so
+
 # Annotation-pipeline parallelism (Increment 1): the parallelized annotation files (per-source
 # multiprocessing fan-out in expand_and_annotate_snps.py + the mclapply wave in
 # Rscript_run_full_analysis.R). The PREBUILT base image (inferno-pipeline:dev) carries the OLD serial

@@ -285,7 +285,7 @@ if(!(.fullres_mode %in% c("all", "hits")))
 ## matching `... | sort -u`. (A plain `variant_id %in% target` would over-capture at
 ## multi-allelic positions where GTEx interleaves co-located variant_ids.)
 find_genes_first_run <- function(vid_vec, gene_vec, target_ids) {
-    hit <- vid_vec %in% target_ids               # logical, in file order
+    hit <- data.table::`%chin%`(vid_vec, target_ids)   # logical, in file order
     first <- which(hit)[1L]
     if(is.na(first)) return(character(0))
     n <- length(hit); run_end <- first
@@ -332,16 +332,128 @@ read_eqtl_for_task <- function(gtex_file, regions, hdr) {
     dt[, (1:2) := NULL]; setnames(dt, hdr); dt[]
 }
 
+## ---- COLOC_ABF=fast|classic (default fast): the per-(gene,tissue) coloc.abf summary ----
+## "classic" calls coloc.abf on per-gene data.frames. "fast" evaluates the SAME formulas (coloc 3.2.1:
+## process.dataset -> approx.bf.p -> merge -> combine.abf) on plain vectors, and still hands every
+## colocalized pair (and anything unusual) to the classic code, so detailed files come from coloc itself.
+## Byte-exact by construction: element-wise arithmetic is written operation-for-operation, and sums run in
+## the row order merge() produces (coloc names SNPs "SNP.<i>" and merge sorts those names as text).
+COLOC_ABF <- Sys.getenv("COLOC_ABF", unset="fast"); if(!nzchar(COLOC_ABF)) COLOC_ABF <- "fast"
+if(!(COLOC_ABF %in% c("fast", "classic")))
+    stop("COLOC_ABF must be 'fast' or 'classic', got: '", COLOC_ABF, "'")
+## Only "hits" mode can skip coloc.abf: COLOC_FULLRESULTS=all needs its per-SNP table for every pair.
+.use_fast_abf <- COLOC_ABF == "fast" && .fullres_mode == "hits"
+.snp_text_order <- sort.list(sprintf("SNP.%s", 1:30000))   # built pre-fork, COW-shared
+.snp_order_cache <- new.env()
+abf_snp_order <- function(n) {
+    key <- as.character(n); o <- .snp_order_cache[[key]]
+    if(is.null(o)) {
+        o <- if(n <= length(.snp_text_order)) .snp_text_order[.snp_text_order <= n]
+             else sort.list(sprintf("SNP.%s", 1:n))
+        .snp_order_cache[[key]] <- o
+    }
+    o
+}
+abf_logsum <- function(x) { m <- max(x); m + log(sum(exp(x - m))) }
+abf_logdiff <- function(x, y) { m <- max(x, y); m + log(exp(x - m) - exp(y - m)) }
+## approx.bf.p: z2 = qnorm(0.5 * p, lower.tail=FALSE)^2; s = case proportion (NULL for quant)
+abf_labf <- function(z2, f, N, sd_prior, s=NULL) {
+    V <- if(is.null(s)) 1/(2 * N * f * (1 - f)) else 1/(2 * N * f * (1 - f) * s * (1 - s))
+    r <- sd_prior^2/(sd_prior^2 + V)
+    0.5 * (log(1 - r) + (r * z2))
+}
+## combine.abf with coloc.abf's default priors
+abf_posteriors <- function(l1, l2, p1=1e-04, p2=1e-04, p12=1e-05) {
+    s1 <- abf_logsum(l1); s2 <- abf_logsum(l2); s12 <- abf_logsum(l1 + l2)
+    all.abf <- c(0, log(p1) + s1, log(p2) + s2,
+                 log(p1) + log(p2) + abf_logdiff(s1 + s2, s12), log(p12) + s12)
+    exp(all.abf - abf_logsum(all.abf))
+}
+## abf_region: per-(tag,tissue) setup; returns f(gene_id) -> c(nsnps, PP.H0..H4), or NULL when the gene
+## needs the classic code (no overlap, unequal or unorderable SNP sets).
+abf_region <- function(gwas, eqtl, gtex_n) {
+    u <- unique(c(gwas$gtex_id1, gwas$gtex_id2))
+    c1 <- match(gwas$gtex_id1, u); c2 <- match(gwas$gtex_id2, u); ce <- match(eqtl$variant_id, u)
+    rs <- match(gwas[,rsid_col], unique(gwas[,rsid_col]))
+    pos <- gwas[,pos_col]; f <- gwas[,maf_col]; p1 <- gwas[,pval_col]; p2 <- eqtl$pval_nominal
+    l1 <- if(QUANT_GWAS) abf_labf(qnorm(0.5 * p1, lower.tail=FALSE)^2, f, sample_size, 0.15)
+          else abf_labf(qnorm(0.5 * p1, lower.tail=FALSE)^2, f, sample_size, 0.2, case_prop)
+    z2 <- qnorm(0.5 * p2, lower.tail=FALSE)^2
+    genes <- unique(eqtl$gene_id)
+    rows <- split(seq_len(nrow(eqtl)), factor(match(eqtl$gene_id, genes), levels=seq_along(genes)))
+    names(rows) <- genes
+    function(gene_id) {
+        rw <- rows[[gene_id]]; e <- ce[rw]
+        has <- logical(length(u)); has[e[!is.na(e)]] <- TRUE
+        m1 <- has[c1]; k <- which(m1 | has[c2]); k <- k[!duplicated(rs[k])]   # first row per rsID
+        g <- ifelse(m1[k], c1[k], c2[k])
+        sel <- logical(length(u)); sel[g] <- TRUE
+        j <- which(!is.na(e)); j <- j[sel[e[j]]]
+        if(length(j) != length(k) || length(k) == 0L) return(NULL)
+        if(any(e[j] != g)) {                      # same re-sort by position the classic code attempts
+            q <- order(pos[k]); k <- k[q]; g <- g[q]
+            if(any(e[j] != g)) return(NULL)
+        }
+        o <- abf_snp_order(length(k)); k <- k[o]; j <- rw[j][o]
+        ok <- f[k] > 0 & p1[k] > 0 & p2[j] > 0; ok <- ok & !is.na(ok)   # coloc's own SNP filter
+        if(!all(ok)) { k <- k[ok]; j <- j[ok]; if(!length(k)) return(NULL) }
+        c(length(k), abf_posteriors(l1[k], abf_labf(z2[j], f[k], gtex_n, 0.15)))
+    }
+}
+
+## ---- COLOC_GWAS_READ=windows|full (default windows): how the GWAS file reaches each chromosome ----
+## "full" scans the whole summary file once PER chromosome and parses every row. "windows" scans it ONCE
+## and keeps only what the region setup uses: rows whose rsID is a tag on that chromosome, and rows within
+## 500kb of a tag. Same rows, same order, same parser. The scan has to trust the tag position in the SNP
+## list, so any chromosome where that disagrees with the GWAS file's own position falls back to "full", as
+## does the whole file if the combined read fails (one malformed row must not cost the other chromosomes).
+## Alleles are read as text: few rows can hold only "T", which read.table would otherwise turn into TRUE.
+COLOC_GWAS_READ <- Sys.getenv("COLOC_GWAS_READ", unset="windows")
+if(!nzchar(COLOC_GWAS_READ)) COLOC_GWAS_READ <- "windows"
+if(!(COLOC_GWAS_READ %in% c("windows", "full")))
+    stop("COLOC_GWAS_READ must be 'windows' or 'full', got: '", COLOC_GWAS_READ, "'")
+read_gwas_chr <- function(this_chr)
+    try(read.table(pipe(paste0("awk -F$'\t' '$", chr_col, "==\"", this_chr, "\" || $", chr_col, "==\"", gsub("chr", "", this_chr), "\"' ", gwas_summary_file)), header=F, sep="\t", quote="", as.is=T), silent=TRUE)
+read_gwas_windows <- function(tags) {
+    tf <- tempfile("coloc_tags_"); on.exit(unlink(tf), add=TRUE)
+    write.table(unique(data.frame(gsub("chr", "", tags$chr), tags$rsID, format(tags$pos, scientific=FALSE, trim=TRUE))),
+                tf, quote=F, sep="\t", row.names=F, col.names=F)
+    prog <- paste0("NR==FNR {n[$1]++; id[$1,$2]; p[$1,n[$1]]=$3; next} ",
+                   "{c=$", chr_col, "; sub(/^chr/,\"\",c); if(!(c in n)) next; k=((c,$", rsid_col, ") in id); ",
+                   "for(i=1; !k && i<=n[c]; i++) {d=$", pos_col, "-p[c,i]; if(d<=500000 && d>=-500000) k=1} if(k) print}")
+    cls <- rep(NA, length(strsplit(readLines(gwas_summary_file, n=1), "\t", fixed=T)[[1]]))
+    cls[c(allele1_col, allele2_col)] <- "character"
+    all_rows <- try(read.table(pipe(paste("awk -F'\t'", shQuote(prog), shQuote(tf), shQuote(gwas_summary_file))),
+                               header=F, sep="\t", quote="", as.is=T, colClasses=cls), silent=TRUE)
+    if(inherits(all_rows, "try-error")) {
+        cat("Could not read all regions at once, so reading the GWAS file once per chromosome\n")
+        return(NULL)
+    }
+    by_chr <- split(all_rows, gsub("^chr", "", all_rows[,chr_col]))
+    out <- list()
+    for(this_chr in unique(tags$chr)) {
+        d <- by_chr[[gsub("chr", "", this_chr)]]; if(is.null(d)) next
+        tg <- tags[tags$chr == this_chr,]; m <- match(d[,rsid_col], tg$rsID)
+        if(!isTRUE(all(d[!is.na(m),pos_col] == tg$pos[m[!is.na(m)]]))) {
+            cat("Tag positions differ between the SNP list and the GWAS file on", this_chr, "-- reading it in full\n")
+            d <- read_gwas_chr(this_chr)
+        }
+        out[[this_chr]] <- d
+    }
+    out
+}
+
 cat("Building per-chromosome context (serial; GWAS reads only, no GTEx decompression)\n")
 chrs <- unique(top_snps$chr)
+.gwas_by_chr <- if(COLOC_GWAS_READ == "windows") read_gwas_windows(top_snps)
 tissues <- list.files(gtex_dir)
 chr_ctx <- list()
 for(this_chr in chrs) {
     cat("Parsing", this_chr, "\n")
 
     ## read in the summary data from this chromosome
-    this_gwas_data <- try(read.table(pipe(paste0("awk -F$'\t' '$", chr_col, "==\"", this_chr, "\" || $", chr_col, "==\"", gsub("chr", "", this_chr), "\"' ", gwas_summary_file)), header=F, sep="\t", quote="", as.is=T), silent=TRUE)
-    if(inherits(this_gwas_data, "try-error")) {
+    this_gwas_data <- if(is.list(.gwas_by_chr)) .gwas_by_chr[[this_chr]] else read_gwas_chr(this_chr)
+    if(is.null(this_gwas_data) || inherits(this_gwas_data, "try-error")) {
         cat("No GWAS data available for", this_chr, "so skipping this\n")
         next
     }
@@ -409,12 +521,13 @@ cat("Running COLOC across", COLOC_CORES, "workers over", nrow(tasks), "(chr,tiss
 ## COLOC_TRIM=auto: reclaim the dropped rsid_match/ensembl_xref pages to R's free list before forking,
 ## so workers neither COW-inherit nor gc-copy them. gc() is output-transparent. (keep: no-op skip, to
 ## reproduce the old pre-fork state for the A/B RAM comparison.)
-if(COLOC_TRIM == "auto") gc()
+if(COLOC_TRIM == "auto") { rm(.gwas_by_chr); gc() }
 .coloc_results <- mclapply(seq_len(nrow(tasks)), function(i) {
     this_chr <- tasks$chr[i]; gtex_tiss <- tasks$tiss[i]
     region_ctx <- chr_ctx[[this_chr]]$region_ctx
     this_chr_gtex_rsid_match <- chr_ctx[[this_chr]]$rsid_match   # per-chr; used only by the locuszoom branch
     gtex_tiss_match <- gsub("_", " ", gtex_tiss)
+    fast_vals <- list(); fast_ids <- list()   # COLOC_ABF=fast: summary values / identifying columns
     task_rows <- list()   # Variant A: accumulate this task's coloc summary rows in memory (no per-gene files)
     cat("Analyzing", this_chr, gtex_tiss_match, "\n")
     gtex_file <- paste0(gtex_dir, "/", gtex_tiss, "/", gtex_tiss,
@@ -449,14 +562,16 @@ if(COLOC_TRIM == "auto") gc()
                 }
             }
             ## --- read_eqtl: all rows for those genes, IN FILE ORDER (plain logical subset) ---
-            all_eqtl_data <- as.data.frame(eqtl_dt[gene_id %in% all_genes])
+            all_eqtl_data <- as.data.frame(eqtl_dt[data.table::`%chin%`(gids, all_genes)])
             ## Lever 2: coerce the 3 numeric cols ONCE per tag (was per-gene; as.numeric is element-wise
             ## and idempotent) and split by gene ONCE (was a per-gene full re-scan, 21% of worker CPU).
             ## Byte-exact: same values, same rows, same order fed to coloc.abf.
             all_eqtl_data$pval_nominal <- as.numeric(all_eqtl_data$pval_nominal)
             all_eqtl_data$slope        <- as.numeric(all_eqtl_data$slope)
             all_eqtl_data$slope_se     <- as.numeric(all_eqtl_data$slope_se)
-            .eqtl_by_gene <- split(all_eqtl_data, all_eqtl_data$gene_id)
+            .eqtl_by_gene <- if(!.use_fast_abf) split(all_eqtl_data, all_eqtl_data$gene_id)
+            abf_fast <- if(.use_fast_abf) abf_region(this_region_gwas_snps, all_eqtl_data,
+                gtex_sample_sizes$eqtl_samp_num[gtex_sample_sizes$tissmatch==gtex_tiss_match])
 
             cat("Found", length(unique(all_eqtl_data$gene_id)), "genes tested in tissue",
                 gtex_tiss_match, "taking up",
@@ -474,7 +589,22 @@ if(COLOC_TRIM == "auto") gc()
                 .stripped_id <- strsplit(this_gene_id, ".", fixed=T)[[1]][1]
                 gene_name <- if(.stripped_id %in% names(gene_name_lookup)) gene_name_lookup[[.stripped_id]] else character(0)
 
-                this_eqtl_data <- .eqtl_by_gene[[this_gene_id]]   # Lever 2: O(1), was a full re-scan
+                ## COLOC_ABF=fast: done here unless the pair colocalizes (within rounding) or is unusual
+                if(!is.null(abf_fast) && length(gene_name) == 1L) {
+                    .v <- abf_fast(this_gene_id)
+                    if(!is.null(.v) && is.finite(.v[6]) && .v[6] < coloc_h4_thresh - 1e-6) {
+                        .basename <- paste0(gene_name, "_", this_gene_id, "_summary.txt")
+                        .eqtl_info <- strsplit(.basename, "_")[[1]]
+                        .tag_dir <- gsub("/", "_", this_tag, fixed=T)
+                        fast_vals[[length(fast_vals) + 1L]] <- .v
+                        fast_ids[[length(fast_ids) + 1L]] <- c(.tag_dir, gtex_tiss, .eqtl_info[1], .eqtl_info[2],
+                                                              paste0(.tag_dir, "/", gtex_tiss, "/", .basename))
+                        next
+                    }
+                }
+
+                this_eqtl_data <- if(!.use_fast_abf) .eqtl_by_gene[[this_gene_id]]   # Lever 2: O(1), was a full re-scan
+                                  else all_eqtl_data[all_eqtl_data$gene_id == this_gene_id,]
 
                 cat("Found", nrow(this_eqtl_data), "SNPs tested for eQTL with", gene_name, this_gene_id, "\n")
 
@@ -677,6 +807,17 @@ if(COLOC_TRIM == "auto") gc()
     ## Variant A: return this task's accumulated summary rows (was: return(NULL)). A task that found no
     ## genes (or hit the "no GTEx file" early-return above) yields NULL, dropped by the rbind below; a
     ## failed fork still returns a try-error, so the guard just below is unchanged and still correct.
+    if(length(fast_vals) > 0L) {
+        ## same write.table->read.table round trip as the classic rows (see Variant A), once per task
+        .num <- read.table(text=capture.output(
+                    write.table(unlist(fast_vals), "", quote=F, sep="\t", row.names=F, col.names=F)),
+                  header=F, sep="\t", quote="", as.is=T)[[1]]
+        .num <- matrix(as.numeric(.num), ncol=6, byrow=TRUE); .ids <- do.call(rbind, fast_ids)
+        task_rows[[length(task_rows) + 1L]] <- data.frame(
+            tag_region=.ids[,1], tissue=.ids[,2], eqtl_gene_name=.ids[,3], eqtl_gene_id=.ids[,4],
+            nsnps=.num[,1], PP.H0.abf=.num[,2], PP.H1.abf=.num[,3], PP.H2.abf=.num[,4],
+            PP.H3.abf=.num[,5], PP.H4.abf=.num[,6], .sortkey=.ids[,5], stringsAsFactors=FALSE)
+    }
     if(length(task_rows) == 0L) return(NULL)
     return(do.call(rbind, task_rows))
 }, mc.cores=COLOC_CORES, mc.preschedule=FALSE)
@@ -948,6 +1089,49 @@ if(nrow(top_coloc_hits) == 0) {
     cat("No colocalized signals found, exiting!\n", file=summary_file, append=T)    
 } else {
 
+## ---- table building without row-by-row rbind() ----
+## The loops below used to grow each table with X <- rbind(X, one_row), which copies the whole table (and
+## re-merges every factor's levels) on every row: minutes on thousands of rows, and quadratic in the number
+## of colocalized SNPs. They now collect rows in a list, or look all rows up at once. Column types matter:
+## under R 3.6 cbind() turned text into factors whose levels run in order of first appearance, and later
+## summaries sort by those levels, so as_level_factor() keeps exactly that.
+bind_rows <- function(rows) {
+    if(length(rows) == 0L) return(data.frame(stringsAsFactors = F))
+    as.data.frame(data.table::rbindlist(rows))
+}
+as_level_factor <- function(x) factor(x, levels=unique(x))
+## motif_tables: for each row of `hits`, the HOMER motifs overlapping SNP snps[i]. Returns the summary
+## (one row per hit, motif fields joined by ";") and the long form (one row per hit x motif).
+motif_tables <- function(hits, snps, motifs, long_cols) {
+    snps <- as.character(snps); idx <- split(seq_len(nrow(motifs)), motifs$rsID)[snps]
+    n <- lengths(idx); uniq <- unique(snps[n > 0]); ui <- idx[match(uniq, snps)]
+    txt <- function(col, f=identity) {
+        v <- vapply(ui, function(k) paste(f(motifs[[col]][k]), collapse=";"), "")
+        as_level_factor(ifelse(n > 0, v[match(snps, uniq)], "NA"))
+    }
+    chr <- vapply(ui, function(k) paste(unique(motifs$chr[k]), collapse=";"), "")
+    summary <- cbind(hits, num_motif_hits=as.numeric(n),
+        motif_chr=as_level_factor(ifelse(n > 0, chr[match(snps, uniq)], "NA")),
+        motif_starts=txt("motif_start"), motif_ends=txt("motif_end"), tfs=txt("tf_name"),
+        log_odds_scores=txt("log_odds_score"), strands=txt("strand"), relative_snp_pos=txt("relative_snp_pos"),
+        ref_pwms=txt("ref_pwm"), alt_pwms=txt("alt_pwm"), delta_pwms=txt("delta_pwm"),
+        rounded_delta_pwms=txt("delta_pwm", function(x) round(x, digits=2)),
+        ref_probs=txt("ref_prob"), alt_probs=txt("alt_prob"), motif_seqs=txt("motif_seq"))
+    long <- if(any(n > 0)) cbind(hits[rep(seq_along(n), n), long_cols], motifs[unlist(idx, use.names=FALSE),])
+            else data.frame(stringsAsFactors = F)
+    list(summary=summary, long=long)
+}
+## eqtl_effects: adds the directly-overlapping eQTL's effect to each hit (SNP + tissue + gene). A hit with
+## several matches is reported and left out, as before.
+eqtl_effects <- function(hits, snps, eqtls) {
+    key <- function(snp, tissue, gene) paste(snp, tissue, gene, sep="\r")
+    want <- key(snps, hits$tissue, hits$eqtl_gene_name); have <- key(eqtls$rsID, eqtls$tissue, eqtls$gene_name)
+    count <- tabulate(match(have, unique(want)), length(unique(want)))[match(want, unique(want))]
+    for(i in which(count > 1))
+        cat("There were multiple hits for SNP", as.character(snps[i]), "tissue", as.character(hits$tissue[i]), "and gene", as.character(hits$eqtl_gene_name[i]), "\n")
+    cbind(hits, eqtls[match(want, have), c("beta", "t_stat", "se", "p_value")])[count <= 1,]
+}
+
 {
 enh_start_time <- proc.time()
 
@@ -961,10 +1145,48 @@ roadmap_enh_overlaps <- read.table(roadmap_overlap_f, header=T, sep="\t", quote=
 ## now for each of the most colocalized hits, figure out if the top SNP is in one of these
 ## datasets.  we want to store all this information: which SNP, which tag region, which eQTL
 ## dataset and target gene, etc
-top_coloc_enh_overlaps <- data.frame(stringsAsFactors = F)
+top_rows <- list()
 ## also make one to store more variants, accounting for some amount (coloc_abf_thresh) of the
 ## individual SNP probability
-top_coloc_enh_overlaps.expanded <- data.frame(stringsAsFactors = F)
+expanded_rows <- list()
+
+## the per-SNP tables of the colocalized pairs: parse only the 4 columns used here, in parallel
+coloc_hit_files <- paste0(outdir, '/tables/gtex_coloc/', top_coloc_hits$tag_region, '/', top_coloc_hits$tissue,
+                          '/', top_coloc_hits$eqtl_gene_name, '_', top_coloc_hits$eqtl_gene_id, '_full_results.txt')
+coloc_hit_data <- mclapply(coloc_hit_files, function(f) {
+    hdr <- strsplit(readLines(f, n=1), "\t", fixed=T)[[1]]
+    cls <- rep("NULL", length(hdr)); cls[hdr %in% c("V.df2", "z.df2", "SNP.PP.H4")] <- "numeric"; cls[hdr == "rsID"] <- NA
+    read.table(f, header=T, sep="\t", quote="", as.is=T, colClasses=cls)
+}, mc.cores=COLOC_CORES)
+if(any(vapply(coloc_hit_data, function(x) is.null(x) || inherits(x, "try-error"), logical(1))))
+    stop("could not read the detailed results of a colocalized pair")
+
+## enhancer annotation of one SNP, worked out once per SNP (the same SNPs recur across genes and tissues).
+## Up to 2026-12-19 the FANTOM5 columns here were filled from the Roadmap hits (a copy-paste slip in the
+## original script), so tables of the expanded SNP set made before then always say 0 FANTOM5 tissues.
+snp_enh_cache <- new.env()
+snp_enhancers <- function(this_rsid) {
+    if(!is.null(hit <- snp_enh_cache[[this_rsid]])) return(hit)
+    f5_hits <- fantom5_enh_overlaps[fantom5_enh_overlaps$rsID==this_rsid,]
+    hmm_hits <- roadmap_enh_overlaps[roadmap_enh_overlaps$rsID==this_rsid,]
+    f5_tag_name_cols <- which(colnames(f5_hits) %in% c("tag_name", "tag_no_rsid"))
+    f5_hits <- unique(f5_hits[,-f5_tag_name_cols])
+    hmm_tag_name_cols <- which(colnames(hmm_hits) %in% c("tag_name", "tag_no_rsid"))
+    hmm_hits <- unique(hmm_hits[,-hmm_tag_name_cols])
+    if(nrow(hmm_hits) > 1) stop("Too many Roadmap entries for SNP ", this_rsid)
+    f5_tissues <- unique(f5_hits$enh_source); f5_classes <- unique(f5_hits$enh_class)
+    has_f5 <- nrow(f5_hits) > 0; has_hmm <- nrow(hmm_hits) == 1
+    pick <- function(have, value, none) if(have) value else none
+    hit <- data.frame(
+        num_f5_tissues=pick(has_f5, length(f5_tissues), 0), f5_tissues=pick(has_f5, paste(f5_tissues, collapse=","), "None"),
+        num_f5_tissue_classes=pick(has_f5, length(f5_classes), 0), f5_tissue_classes=pick(has_f5, paste(f5_classes, collapse=","), "None"),
+        num_hmm_tissues=pick(has_hmm, hmm_hits$num_hmm_tissues, 0), hmm_tissues=pick(has_hmm, hmm_hits$hmm_tissues, "None"),
+        num_hmm_enh_states=pick(has_hmm, hmm_hits$num_hmm_enh_states, 0), hmm_enh_states=pick(has_hmm, hmm_hits$hmm_enh_states, "None"),
+        num_hmm_classes=pick(has_hmm, hmm_hits$num_hmm_classes, 0), hmm_classes=pick(has_hmm, hmm_hits$hmm_classes, "None"),
+        stringsAsFactors=T)
+    snp_enh_cache[[this_rsid]] <- hit
+    hit
+}
 
 for(i in seq(nrow(top_coloc_hits))) {
     ## this starts out as just a row of the coloc data but is supplemented
@@ -972,12 +1194,7 @@ for(i in seq(nrow(top_coloc_hits))) {
     ## save the original row, for the expanded SNP set analysis
     this_orig_comparison <- this_comparison
 
-    ## to read in the full data, we need to reconstruct the path
-    this_data_file <- paste0(outdir, '/tables/gtex_coloc/', this_comparison$tag_region, '/',
-                             this_comparison$tissue, '/', this_comparison$eqtl_gene_name, '_',
-                             this_comparison$eqtl_gene_id, '_full_results.txt')
-
-    this_coloc_data <- read.table(this_data_file, header=T, sep="\t", quote="", as.is=T)
+    this_coloc_data <- coloc_hit_data[[i]]
     
     ## get the best SNP for the summary data frame. start by ordering all the probabilities
     indiv_snp_prob_order <- order(this_coloc_data$SNP.PP.H4, decreasing=T)
@@ -1064,7 +1281,7 @@ for(i in seq(nrow(top_coloc_hits))) {
         this_comparison <- cbind(this_comparison, num_hmm_tissues=0, hmm_tissues="None", num_hmm_enh_states=0, hmm_enh_states="None", num_hmm_classes=0, hmm_classes="None")        
     }
 
-    top_coloc_enh_overlaps <- rbind(top_coloc_enh_overlaps, this_comparison)
+    top_rows[[i]] <- this_comparison
 
     ## -----------------------------    
     ## now go through the full set of overlapping SNPs and check for enhancer hits    
@@ -1078,59 +1295,10 @@ for(i in seq(nrow(top_coloc_hits))) {
                                       eqtl_variance=expanded_snp_data$V.df2,
                                       eqtl_beta=expanded_snp_data$z.df2*sqrt(expanded_snp_data$V.df2))
 
-    for(j in seq(length(top_causal_snp_set))) {
-        this_rsid <- top_causal_snp_set[j]
-        ## grab the row from the first expanded data frame
-        this_snp_comparison <- this_expanded_comparison[j,]
-
-        this_snp_causal_f5_hits <- fantom5_enh_overlaps[fantom5_enh_overlaps$rsID==this_rsid,]
-        this_snp_causal_hmm_hits <- roadmap_enh_overlaps[roadmap_enh_overlaps$rsID==this_rsid,]
-
-        ## because we may have one variant in several tag regions, only look at the unique variants
-        f5_tag_name_cols <- which(colnames(this_snp_causal_f5_hits) %in% c("tag_name", "tag_no_rsid"))
-        this_snp_causal_f5_hits <- unique(this_snp_causal_hmm_hits[,-f5_tag_name_cols])
-        
-        hmm_tag_name_cols <- which(colnames(this_snp_causal_hmm_hits) %in% c("tag_name", "tag_no_rsid"))
-        this_snp_causal_hmm_hits <- unique(this_snp_causal_hmm_hits[,-hmm_tag_name_cols])
-
-        
-        if(nrow(this_snp_causal_f5_hits) > 0) {
-            if(PRINT_MSGS) {
-                cat("Shared causal SNP", this_rsid, "for", as.character(this_comparison$eqtl_gene_name), "eQTL in GTEx",
-                    as.character(this_comparison$tissue), "in", as.character(this_comparison$tag_region),
-                    "region found to overlap FANTOM5 enhancer\n")
-            }
-            
-            ## store information about the fantom5 overlaps
-            all_f5_tissues <- unique(this_snp_causal_f5_hits$enh_source)
-            all_f5_classes <- unique(this_snp_causal_f5_hits$enh_class)
-
-            this_snp_comparison <- cbind(this_snp_comparison, num_f5_tissues=length(all_f5_tissues), f5_tissues=paste(all_f5_tissues, collapse=","), num_f5_tissue_classes=length(all_f5_classes), f5_tissue_classes=paste(all_f5_classes, collapse=","))
-        } else {
-            ## fill in with negative data
-            this_snp_comparison <- cbind(this_snp_comparison, num_f5_tissues=0, f5_tissues="None", num_f5_tissue_classes=0, f5_tissue_classes="None")        
-        }
-        
-        if(nrow(this_snp_causal_hmm_hits)==1) {
-            if(PRINT_MSGS) {
-                cat("Shared causal SNP", this_rsid, "for", as.character(this_comparison$eqtl_gene_name), "eQTL in",
-                    as.character(this_comparison$tissue), "in", as.character(this_comparison$tag_region),
-                    "region found to overlap Roadmap enhancer\n")
-            }
-            
-            ## store information about the roadmap overlaps (this one is easier because it's
-            ## already computed)        
-            this_snp_comparison <- cbind(this_snp_comparison, num_hmm_tissues=this_snp_causal_hmm_hits$num_hmm_tissues, hmm_tissues=this_snp_causal_hmm_hits$hmm_tissues, num_hmm_enh_states=this_snp_causal_hmm_hits$num_hmm_enh_states, hmm_enh_states=this_snp_causal_hmm_hits$hmm_enh_states, num_hmm_classes=this_snp_causal_hmm_hits$num_hmm_classes, hmm_classes=this_snp_causal_hmm_hits$hmm_classes)
-        } else if(nrow(this_snp_causal_hmm_hits) > 1) {
-            ## check this just for debugging
-            cat("Too many Roadmap entries for SNP", this_snp_causal_snp_rsid, "\n")
-        } else {
-            this_snp_comparison <- cbind(this_snp_comparison, num_hmm_tissues=0, hmm_tissues="None", num_hmm_enh_states=0, hmm_enh_states="None", num_hmm_classes=0, hmm_classes="None")        
-        }
-
-        top_coloc_enh_overlaps.expanded <- rbind(top_coloc_enh_overlaps.expanded, this_snp_comparison)        
-    }
+    expanded_rows[[i]] <- cbind(this_expanded_comparison, bind_rows(lapply(top_causal_snp_set, snp_enhancers)))
 }
+top_coloc_enh_overlaps <- bind_rows(top_rows)
+top_coloc_enh_overlaps.expanded <- bind_rows(expanded_rows)
 
 ## add a column for whether there is enhancer overlap or not
 top_coloc_enh_overlaps$any_enh_overlap <- ifelse(top_coloc_enh_overlaps$num_f5_tissues > 0 | top_coloc_enh_overlaps$num_hmm_tissues > 0, "yes", "no")
@@ -1531,63 +1699,13 @@ if(check_param(param_ref, "homer_motif_pwm_file") & check_param(param_ref, "home
     ## we want to add this information in summarized form to the enhancer overlap table but
     ## also have a file with all the unique motif overlaps in separate rows, so make two data
     ## frames
-    top_coloc_enh_motif_overlaps <- data.frame(stringsAsFactors = F)
-    ## set up an empty DF for the motif overlaps only
-    top_coloc_motif_overlaps <- data.frame(stringsAsFactors = F)
     ## create an indexing vector for the non-enhancer columns of the DF
     non_enh_cols <- colnames(top_coloc_enh_overlaps) %in% colnames(top_coloc_hits) |
         colnames(top_coloc_enh_overlaps) %in% c("top_coloc_snp", "max_coloc_prob")
-    
-    ## now go through and find pwm overlaps
-    for(i in seq(nrow(top_coloc_enh_overlaps))) {
-        this_data <- top_coloc_enh_overlaps[i,]
-
-        ## find all the motif overlaps for the top SNP here
-        this_motif_overlaps <- homer_pwm_overlaps[homer_pwm_overlaps$rsID==this_data$top_coloc_snp,]
-        ## TODO: only use unique SNPs across tag regions here..        
-        
-        ## only include it in the output if there are any hits
-        if(nrow(this_motif_overlaps) > 0) {
-            ## first add all these separate files to the motif-only DF
-            top_coloc_motif_overlaps <- rbind(top_coloc_motif_overlaps, cbind(
-                this_data[rep(1, times=nrow(this_motif_overlaps)),non_enh_cols],
-                this_motif_overlaps))
-            
-            ## now make a summary and add it to the DF with enhancer info as well
-            this_data <- cbind(this_data,
-                               num_motif_hits=nrow(this_motif_overlaps), 
-                               motif_chr=unique(this_motif_overlaps$chr), 
-                               motif_starts=paste(this_motif_overlaps$motif_start, collapse=";"),
-                               motif_ends=paste(this_motif_overlaps$motif_end, collapse=";"),
-                               tfs=paste(this_motif_overlaps$tf_name, collapse=";"),
-                               log_odds_scores=paste(this_motif_overlaps$log_odds_score, collapse=";"),
-                               strands=paste(this_motif_overlaps$strand, collapse=";"),
-                               relative_snp_pos=paste(this_motif_overlaps$relative_snp_pos, collapse=";"),
-                               ref_pwms=paste(this_motif_overlaps$ref_pwm, collapse=";"),
-                               alt_pwms=paste(this_motif_overlaps$alt_pwm, collapse=";"),
-                               delta_pwms=paste(this_motif_overlaps$delta_pwm, collapse=";"),
-                               rounded_delta_pwms=paste(round(this_motif_overlaps$delta_pwm, digits=2), collapse=";"), 
-                               ref_probs=paste(this_motif_overlaps$ref_prob, collapse=";"),
-                               alt_probs=paste(this_motif_overlaps$alt_prob, collapse=";"),
-                               motif_seqs=paste(this_motif_overlaps$motif_seq, collapse=";"))
-            
-            ## now add this row to the summary DF
-            top_coloc_enh_motif_overlaps <- rbind(top_coloc_enh_motif_overlaps, this_data)
-        } else {
-            ## if there are no overlaps, note that in the summary
-            ## now make a summary and add it to the DF with enhancer info as well
-            this_data <- cbind(this_data, num_motif_hits=0, 
-                               motif_chr="NA", motif_starts="NA", motif_ends="NA", tfs="NA",
-                               log_odds_scores="NA", strands="NA", relative_snp_pos="NA",
-                               ref_pwms="NA", alt_pwms="NA", delta_pwms="NA",
-                               rounded_delta_pwms="NA", ref_probs="NA", alt_probs="NA",
-                               motif_seqs="NA")
-            
-            ## now add this row to the summary DF
-            top_coloc_enh_motif_overlaps <- rbind(top_coloc_enh_motif_overlaps, this_data)
-        }
-        
-    }
+    ## TODO: only use unique SNPs across tag regions here..
+    this_motifs <- motif_tables(top_coloc_enh_overlaps, top_coloc_enh_overlaps$top_coloc_snp, homer_pwm_overlaps, non_enh_cols)
+    top_coloc_enh_motif_overlaps <- this_motifs$summary
+    top_coloc_motif_overlaps <- this_motifs$long
 
     ## add a column to easily describe the now 6 different levels: the 3 enhancer levels X
     ## having any motif hits or not
@@ -1726,64 +1844,12 @@ if(MAKE_PLOTS){
     ## -----------------------------------    
     ## next do the expanded SNP set
     ## -----------------------------------
-    ## we want to add this information in summarized form to the enhancer overlap table but
-    ## also have a file with all the unique motif overlaps in separate rows, so make two data
-    ## frames
-    top_coloc_enh_motif_overlaps.expanded <- data.frame(stringsAsFactors = F)
-    ## set up an empty DF for the motif overlaps only
-    top_coloc_motif_overlaps.expanded <- data.frame(stringsAsFactors = F)
-    ## create an indexing vector for the non-enhancer columns of the DF
+    ## the same two tables for the expanded set
     non_enh_cols.expanded <- colnames(top_coloc_enh_overlaps.expanded) %in% colnames(top_coloc_hits) |
         colnames(top_coloc_enh_overlaps.expanded) %in% c("num_prob_expanded_snps", "high_coloc_snp", "coloc_snp_prob")
-    
-    ## now go through and find pwm overlaps
-    for(i in seq(nrow(top_coloc_enh_overlaps.expanded))) {
-        this_data <- top_coloc_enh_overlaps.expanded[i,]
-
-        ## find all the motif overlaps for this particular SNP
-        this_motif_overlaps <- homer_pwm_overlaps[homer_pwm_overlaps$rsID==this_data$high_coloc_snp,]
-        ## only include it in the output if there are any hits
-        if(nrow(this_motif_overlaps) > 0) {
-            ## first add all these separate files to the motif-only DF
-            top_coloc_motif_overlaps.expanded <- rbind(top_coloc_motif_overlaps.expanded, cbind(
-                this_data[rep(1, times=nrow(this_motif_overlaps)),non_enh_cols.expanded],
-                this_motif_overlaps))
-            
-            ## now make a summary and add it to the DF with enhancer info as well
-            this_data <- cbind(this_data,
-                               num_motif_hits=nrow(this_motif_overlaps), 
-                               motif_chr=unique(this_motif_overlaps$chr), 
-                               motif_starts=paste(this_motif_overlaps$motif_start, collapse=";"),
-                               motif_ends=paste(this_motif_overlaps$motif_end, collapse=";"),
-                               tfs=paste(this_motif_overlaps$tf_name, collapse=";"),
-                               log_odds_scores=paste(this_motif_overlaps$log_odds_score, collapse=";"),
-                               strands=paste(this_motif_overlaps$strand, collapse=";"),
-                               relative_snp_pos=paste(this_motif_overlaps$relative_snp_pos, collapse=";"),
-                               ref_pwms=paste(this_motif_overlaps$ref_pwm, collapse=";"),
-                               alt_pwms=paste(this_motif_overlaps$alt_pwm, collapse=";"),
-                               delta_pwms=paste(this_motif_overlaps$delta_pwm, collapse=";"),
-                               rounded_delta_pwms=paste(round(this_motif_overlaps$delta_pwm, digits=2), collapse=";"),                                
-                               ref_probs=paste(this_motif_overlaps$ref_prob, collapse=";"),
-                               alt_probs=paste(this_motif_overlaps$alt_prob, collapse=";"),
-                               motif_seqs=paste(this_motif_overlaps$motif_seq, collapse=";"))
-            
-            ## now add this row to the summary DF
-            top_coloc_enh_motif_overlaps.expanded <- rbind(top_coloc_enh_motif_overlaps.expanded, this_data)
-        } else {
-            ## if there are no overlaps, note that in the summary
-            ## now make a summary and add it to the DF with enhancer info as well
-            this_data <- cbind(this_data, num_motif_hits=0, 
-                               motif_chr="NA", motif_starts="NA", motif_ends="NA", tfs="NA",
-                               log_odds_scores="NA", strands="NA", relative_snp_pos="NA",
-                               ref_pwms="NA", alt_pwms="NA", delta_pwms="NA",
-                               rounded_delta_pwms="NA", ref_probs="NA", alt_probs="NA",
-                               motif_seqs="NA")
-            
-            ## now add this row to the summary DF
-            top_coloc_enh_motif_overlaps.expanded <- rbind(top_coloc_enh_motif_overlaps.expanded, this_data)
-        }
-        
-    }
+    this_motifs <- motif_tables(top_coloc_enh_overlaps.expanded, top_coloc_enh_overlaps.expanded$high_coloc_snp, homer_pwm_overlaps, non_enh_cols.expanded)
+    top_coloc_enh_motif_overlaps.expanded <- this_motifs$summary
+    top_coloc_motif_overlaps.expanded <- this_motifs$long
 
     ## add a column to easily describe the now 6 different levels: the 3 enhancer levels X
     ## having any motif hits or not
@@ -2272,43 +2338,8 @@ if(check_param(param_ref, 'gtex_dir')) {
     ## start with the single top colocalized SNP data
     ## -----------------------------------
     ## we want to add information about the eQTL effect direction to the data frame
-    top_coloc_enh_motif_eqtl_overlaps <- data.frame(stringsAsFactors = F)
-    ## indexing vector
-    non_enh_motif_cols <- colnames(top_coloc_enh_motif_overlaps) %in% colnames(top_coloc_hits) |
-        colnames(top_coloc_enh_motif_overlaps) %in% c("top_coloc_snp", "max_coloc_prob")
-    
-    ## now go through and find eQTL overlaps
-    for(i in seq(nrow(top_coloc_enh_motif_overlaps))) {
-        this_data <- top_coloc_enh_motif_overlaps[i,]
-
-        ## find the eQTL data for the top SNP here. note that we aren't looking for all the
-        ## eQTLs that this SNP has, just the one we found to be colocalized
-        ## so this should give us exactly one hit
-        this_eqtl_overlap <- uniq_snp_eqtl_overlaps[with(uniq_snp_eqtl_overlaps,
-                                                         rsID==this_data$top_coloc_snp & tissue==this_data$tissue & gene_name==this_data$eqtl_gene_name),]
-        ## only include it in the output if there are any hits
-        if(nrow(this_eqtl_overlap)==1) {
-            ## now make a summary and add it to the DF that has the other info as well
-            this_data <- cbind(this_data,
-                               beta=this_eqtl_overlap$beta,
-                               t_stat=this_eqtl_overlap$t_stat,
-                               se=this_eqtl_overlap$se,
-                               p_value=this_eqtl_overlap$p_value)
-            
-            ## now add this row to the summary DF
-            top_coloc_enh_motif_eqtl_overlaps <- rbind(top_coloc_enh_motif_eqtl_overlaps, this_data)
-        } else if(nrow(this_eqtl_overlap)>1) {
-            cat("There were multiple hits for SNP", as.character(this_data$top_coloc_snp), "tissue", as.character(this_data$tissue), "and gene", as.character(this_data$eqtl_gene_name), "\n")
-        } else {
-            ## if there are no overlaps, note that in the summary
-            ## now make a summary and add it to the DF with the other info as well
-            this_data <- cbind(this_data, beta=NA, t_stat=NA, se=NA, p_value=NA)
-            
-            ## now add this row to the summary DF
-            top_coloc_enh_motif_eqtl_overlaps <- rbind(top_coloc_enh_motif_eqtl_overlaps, this_data)
-        }
-        
-    }
+    ## (only the eQTL we found to be colocalized, not all the eQTLs that this SNP has)
+    top_coloc_enh_motif_eqtl_overlaps <- eqtl_effects(top_coloc_enh_motif_overlaps, top_coloc_enh_motif_overlaps$top_coloc_snp, uniq_snp_eqtl_overlaps)
 
     cat(sum(!is.na(top_coloc_enh_motif_eqtl_overlaps$beta)), "out of", nrow(top_coloc_enh_motif_eqtl_overlaps), "colocalization signals were found in direct eQTL overlap dataset\n")
     
@@ -2319,43 +2350,7 @@ if(check_param(param_ref, 'gtex_dir')) {
     ## next do the expanded SNP set
     ## -----------------------------------
     ## we want to add information about the eQTL effect direction to the data frame
-    top_coloc_enh_motif_eqtl_overlaps.expanded <- data.frame(stringsAsFactors = F)
-    ## indexing vector
-    non_enh_motif_cols.expanded <- colnames(top_coloc_enh_motif_overlaps.expanded) %in% colnames(top_coloc_hits) |
-        colnames(top_coloc_enh_motif_overlaps.expanded) %in% c("num_prob_expanded_snps", "high_coloc_snp", "coloc_snp_prob")
-    
-    ## now go through and find pwm overlaps
-    for(i in seq(nrow(top_coloc_enh_motif_overlaps.expanded))) {
-        this_data <- top_coloc_enh_motif_overlaps.expanded[i,]
-
-        ## find the eQTL data for this particular SNP. note that we aren't looking for all the
-        ## eQTLs that this SNP has, just the one we found to be colocalized
-        ## so this should give us exactly one hit
-        this_eqtl_overlap <- uniq_snp_eqtl_overlaps[with(uniq_snp_eqtl_overlaps,
-                                                         rsID==this_data$high_coloc_snp & tissue==this_data$tissue & gene_name==this_data$eqtl_gene_name),]
-        ## only include it in the output if there are any hits
-        if(nrow(this_eqtl_overlap)==1) {
-            ## now make a summary and add it to the DF that has the other info as well
-            this_data <- cbind(this_data,
-                               beta=this_eqtl_overlap$beta,
-                               t_stat=this_eqtl_overlap$t_stat,
-                               se=this_eqtl_overlap$se,
-                               p_value=this_eqtl_overlap$p_value)
-            
-            ## now add this row to the summary DF
-            top_coloc_enh_motif_eqtl_overlaps.expanded <- rbind(top_coloc_enh_motif_eqtl_overlaps.expanded, this_data)
-        } else if(nrow(this_eqtl_overlap)>1) {
-            cat("There were multiple hits for SNP", as.character(this_data$high_coloc_snp), "tissue", as.character(this_data$tissue), "and gene", as.character(this_data$eqtl_gene_name), "\n")
-        } else {
-            ## if there are no overlaps, note that in the summary
-            ## now make a summary and add it to the DF with the other info as well
-            this_data <- cbind(this_data, beta=NA, t_stat=NA, se=NA, p_value=NA)
-            
-            ## now add this row to the summary DF
-            top_coloc_enh_motif_eqtl_overlaps.expanded <- rbind(top_coloc_enh_motif_eqtl_overlaps.expanded, this_data)
-        }
-        
-    }
+    top_coloc_enh_motif_eqtl_overlaps.expanded <- eqtl_effects(top_coloc_enh_motif_overlaps.expanded, top_coloc_enh_motif_overlaps.expanded$high_coloc_snp, uniq_snp_eqtl_overlaps)
 
     cat(sum(!is.na(top_coloc_enh_motif_eqtl_overlaps.expanded$beta)), "out of", nrow(top_coloc_enh_motif_eqtl_overlaps.expanded), "ABF-expanded colocalization signals were found in direct eQTL overlap dataset\n")
     ## also ask how many unique variants this was

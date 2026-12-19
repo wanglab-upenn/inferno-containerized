@@ -234,6 +234,30 @@ wall-clock or RSS headline at this core count.
 
 **Plot-skip toggle (`INFERNO_PLOTS=on|off` shipped, Phase A).** A profiling pass (`profiling/plotprof-*`, which times the graphics-device lifecycle via `R_PROFILE_USER`) found that figure generation is **~24–26 % of the pipeline** — 874 figures / ~615–685 s wall, the bulk of the previously "unaccounted" phase-breakdown block. Of that, **~315 s is serial, single-threaded plotting in the COLOC (47 figures, 145 s) and lncRNA (357 figures, 170 s) scripts** — core-count-independent, so an even larger share on a low-core box. A new `INFERNO_PLOTS=on|off` env toggle (default `on`) skips it: every figure goes through a `make_graphic(name,…); <plot>; dev.off()` span, and a deterministic transform (`profiling/gate-plots.awk`) wraps each of the **47 COLOC + 24 lncRNA** spans in `if(MAKE_PLOTS){ … }` so `off` skips the build entirely. Gating only device-drawing spans is byte-safe by construction (no result-table side effect lives inside a span — verified across all 71) and `on` (the default) runs byte-identically (the braces are transparent). No INFERNO.py change — `INFERNO_PLOTS` is set via `docker -e` and inherited by every child `Rscript`. **Validated:** COLOC `equiv-check.sh` reproduces the pre-change golden byte-identically in **both** `on` and `off` (aggregated summaries + all 7,382 `full_results`); `off` writes **0** COLOC/lncRNA figures with the **202 COLOC + 4750 lncRNA** oracle still exact, while `on` restores the full 404-figure set — both `VALIDATION PASSED`. Measured win: full pipeline **2563 s → 2190 s (−372.86 s, both warm)**. Core-count-independent, **zero new dependencies**. The already-parallelized annotation plotting (~300–370 s) is Phase B; keeping all figures while speeding them on a multi-core box is the separate SP2 (lncRNA plot parallelization)., findings `profiling/plot-skip-toggle-findings.md`.
 
+**Same results, less work (v1.1.0).** A full 60-region IBD run on a 2-vCPU, 16 GB machine went from **79.5 to
+21.6 minutes** with every COLOC and lncRNA result row unchanged, reading the tabix-indexed data described above:
+
+| Switch | Default | What it does |
+|---|---|---|
+| `COLOC_ABF=fast\|classic` | `fast` | runs the colocalization math on vectors and calls `coloc.abf` only for the pairs that colocalize; takes effect with `COLOC_FULLRESULTS=hits` |
+| `COLOC_GWAS_READ=windows\|full` | `windows` | scans the GWAS file once instead of once per chromosome |
+| `INFERNO_PLOTS=on\|off` | `on` | `off` now skips the annotation figures as well as the COLOC and lncRNA ones |
+| `LNCRNA_CACHE=auto\|require\|off` | `auto` | uses precomputed GTEx matrices when they exist and match the run's inputs (`LNCRNA_CACHE_DIR`, default `<expression dir>_cache`) |
+| `LNCRNA_FULL_TABLES=on\|off` | `on` | `off` skips `full_correlation_tables/` (over 1 GB) |
+
+With the defaults every table is still written. To get the timing above, set `COLOC_FULLRESULTS=hits`,
+`INFERNO_PLOTS=off` and `LNCRNA_FULL_TABLES=off`, and build the lncRNA matrices once (13 GB, about 7 minutes with
+8 workers):
+
+```bash
+mkdir -p /mnt/ssd1/inferno/data/advanced/GTEx_v6p_RNAseq_cache
+docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e OPENBLAS_NUM_THREADS=1 \
+  -v /mnt/ssd1/inferno/data:/data:ro -v "$PWD/scripts":/s:ro \
+  -v /mnt/ssd1/inferno/data/advanced/GTEx_v6p_RNAseq_cache:/cache \
+  --entrypoint Rscript inferno-advanced:dev /s/build-lncrna-cache.R /data/advanced/GTEx_v6p_RNAseq \
+  /data/advanced/single_files/GTEx_Data_V6_Annotations_SampleAttributesDS.txt /data/GTEx/gtex_classes.txt /cache 8
+```
+
 **lncRNA correlation (Tier-0 shipped).** With COLOC down to ~30 min, the lncRNA step became the new
 long-pole. Profiling (`profiling/run-lncrna-profile.sh`) found §4 — the correlation loop — was **~95%**
 of it, and that `psych::corr.test` spent most of its time computing **p-values the result-defining
@@ -422,6 +446,17 @@ Zero new dependencies; base image unchanged.
 > (`listOrganism()` works; ORA's `idMappingGene` does not). Pathway is **not** part of the canonical
 > IBD run and has **no oracle**. Making it runnable needs a newer WebGestaltR (risks the R 3.6.3 pin
 > that COLOC/lncRNA reproducibility depends on) or an offline GMT-database mode.
+
+## Corrected in v1.1.0: FANTOM5 columns of the expanded SNP tables
+
+The COLOC tables ending in `_thresh_expanded.txt` cover the set of SNPs that together carry the chosen share of the
+colocalization probability. In v1.0.0 their FANTOM5 enhancer columns were filled from the Roadmap hits by
+mistake, so they always reported no FANTOM5 overlap. If you used those tables from v1.0.0, rerun the COLOC step.
+
+On the IBD example, 281 of 7,506 rows (48 SNPs) now show a FANTOM5 enhancer and ten `_thresh_expanded.txt` tables
+change, including the enhancer statistics, where two of 34 uncorrected comparisons move just below p = 0.05 (0.053
+and 0.052, both now 0.043). Every other table is byte-identical: the top-SNP tables were always right, and the 202
+colocalized genes and 4,750 lncRNA targets do not change.
 
 ## Still deferred
 

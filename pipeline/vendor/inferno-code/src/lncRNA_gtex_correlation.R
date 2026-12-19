@@ -77,6 +77,67 @@ read_chr_expression <- function(chr_file, keep_descs, mode) {
     read.table(pipe(cmd), header=T, sep="\t", as.is=T)
 }
 
+## LNCRNA_FULL_TABLES=on|off (default on). off skips full_correlation_tables/: every gene's correlation with
+## every lncRNA, over 1 GB per run. All files in tables/ are written either way.
+LNCRNA_FULL_TABLES <- Sys.getenv("LNCRNA_FULL_TABLES", unset="on")
+if(!nzchar(LNCRNA_FULL_TABLES)) LNCRNA_FULL_TABLES <- "on"
+if(!(LNCRNA_FULL_TABLES %in% c("on","off")))
+    stop("LNCRNA_FULL_TABLES must be 'on' or 'off', got: '", LNCRNA_FULL_TABLES, "'")
+write_full_table <- if(LNCRNA_FULL_TABLES == "on") write.table else function(...) invisible()
+
+## ---- LNCRNA_CACHE=auto|require|off (default auto): precomputed GTEx matrices ----
+## scripts/build-lncrna-cache.R runs the GTEx-only half of sections 3 and 4 once (same R calls) and stores
+## the matrices. auto uses them when they are complete and match this run's inputs, otherwise the full
+## computation runs; require stops instead. Directory: LNCRNA_CACHE_DIR, else <gtex_expr_dir>_cache.
+LNCRNA_CACHE <- Sys.getenv("LNCRNA_CACHE", unset="auto"); if(!nzchar(LNCRNA_CACHE)) LNCRNA_CACHE <- "auto"
+if(!(LNCRNA_CACHE %in% c("auto","require","off")))
+    stop("LNCRNA_CACHE must be 'auto', 'require' or 'off', got: '", LNCRNA_CACHE, "'")
+## cor(X, M, use="pairwise"), from the compiled bit-identical routine (pairwise_pearson.c) when the image has it
+.pairwise_so <- file.path(dirname(sub("^--file=", "", grep("^--file=", commandArgs(FALSE), value=TRUE)[1])), "pairwise_pearson.so")
+.have_pairwise <- file.exists(.pairwise_so) && !inherits(try(dyn.load(.pairwise_so)), "try-error")
+pairwise_cor <- function(X, M) {
+    r <- if(.have_pairwise) .Call("pairwise_pearson", X, M)
+    if(is.null(r)) cor(X, M, use="pairwise", method="pearson") else r
+}
+## returns the per-chromosome meta data in processing order, or a string saying why it cannot be used.
+## Only the tissue classes this run needs are checked: a trimmed data set may lack the files of the others.
+open_cache <- function(dir, chr_files, sample_info_df, num_PCs, expr_dir, need_classes) {
+    if(!dir.exists(dir)) return(paste("no directory", dir))
+    samp <- gsub("-", ".", sample_info_df$SAMPID, fixed=T); metas <- list(); md5 <- list()
+    for(chr_file in chr_files) {
+        chr <- strsplit(basename(chr_file), "_")[[1]][1]; d <- file.path(dir, chr)
+        m <- if(file.exists(file.path(d, "meta.rds"))) readRDS(file.path(d, "meta.rds")) else return(paste("missing", chr))
+        if(!identical(m$version, 1L)) return(paste(chr, "has another format version"))
+        if(m$num_PCs != num_PCs) return(paste("built for", m$num_PCs, "PCs"))
+        if(m$source_size != file.size(chr_file)) return(paste(basename(chr_file), "has changed"))
+        if(length(metas) && !identical(m$samples, metas[[1]]$samples)) return("sample order differs between chromosomes")
+        if(!identical(m$sample_tissues, sample_info_df$SMTS[match(m$samples, samp)])) return("sample tissues have changed")
+        n <- length(m$samples); g <- length(m$genes)
+        want <- c(expr.f64=8*n*g, resid.f64=8*m$n_resid*g, expr_rank.i16=2*n*g, resid_rank.i16=2*m$n_resid*g)
+        for(cl in need_classes) {
+            k <- m$classes[[cl]]; if(is.null(k)) return(paste("no data for", cl, "on", chr))
+            cells <- length(k$samples) * length(k$genes)
+            want[[sprintf("class%02d_resid.f64", k$id)]] <- 8*cells; want[[sprintf("class%02d_rank.i16", k$id)]] <- 2*cells
+            if(is.null(md5[[cl]])) md5[[cl]] <- unname(tools::md5sum(paste0(expr_dir, "/", gsub(" ", "_", cl), "_top10_PCs.txt")))
+            if(is.na(md5[[cl]])) return(paste("no PC file for", cl))
+            if(!identical(md5[[cl]], k$pc_md5)) return(paste("PCs have changed for", cl))
+            if(!identical(k$samples, which(m$samples %in% samp[!is.na(sample_info_df$inferno_class) & sample_info_df$inferno_class==cl])))
+                return(paste("samples have changed for", cl))
+        }
+        if(!identical(unname(file.size(file.path(d, names(want)))), unname(want))) return(paste(chr, "is incomplete"))
+        m$dir <- d; metas[[chr]] <- m
+    }
+    metas
+}
+## columns first..(first+count-1) of a cached matrix with nr rows
+cache_cols <- function(m, file, nr, first, count) {
+    con <- file(file.path(m$dir, file), "rb"); on.exit(close(con)); is_rank <- grepl("i16$", file)
+    seek(con, (first - 1) * nr * (if(is_rank) 2 else 8))
+    v <- if(is_rank) readBin(con, "integer", nr * count, size=2L) / 2 else readBin(con, "double", nr * count)
+    if(length(v) != nr * count) stop("short read from ", m$dir, "/", file)
+    matrix(v, nrow=nr)
+}
+
 ## -----------------------------------------------------------------------------
 ## 2. Read in data
 ## -----------------------------------------------------------------------------
@@ -212,6 +273,16 @@ lncrna_expression_vectors <- list()
 ## also save their tissue-specific residuals
 lncrna_tissue_resids <- list()
 
+.cache <- if(LNCRNA_CACHE == "off") "switched off" else {
+    open_cache(Sys.getenv("LNCRNA_CACHE_DIR", unset=paste0(sub("/+$", "", gtex_expr_dir), "_cache")),
+               sort(list.files(gtex_expr_dir, 'chr.*_gtex_expression.txt', full.names=T)), sample_info_df, num_PCs, gtex_expr_dir,
+               unique(top_lncrna_hits$gtex_tissue_class))
+}
+if(is.character(.cache)) {
+    if(LNCRNA_CACHE == "require") stop("LNCRNA_CACHE=require, but the precomputed GTEx data cannot be used: ", .cache)
+    cat("Not using precomputed GTEx data:", .cache, "\n"); .cache <- NULL
+} else cat("Using precomputed GTEx data for", length(.cache), "chromosomes\n")
+
 for(this_chr in sort(unique(top_lncrna_hits$V1))) {
     cat("Reading in lncRNA expression levels from", this_chr, "\n")
 
@@ -219,6 +290,13 @@ for(this_chr in sort(unique(top_lncrna_hits$V1))) {
 
     ## §3 only needs this chromosome's colocalized-lncRNA rows; prefilter the read (LNCRNA_READ).
     this_chr_keep <- unique(top_lncrna_hits$eqtl_gene_name[top_lncrna_hits$V1 == this_chr])
+    if(!is.null(.cache)) {
+        ## already filtered to expressed, first-occurrence genes
+        .m <- .cache[[this_chr]]; .cols <- which(.m$genes %in% this_chr_keep)
+        gene_expression_mat <- matrix(vapply(.cols, function(j) cache_cols(.m, "expr.f64", length(.m$samples), j, 1L)[,1],
+                                             numeric(length(.m$samples))),
+                                      nrow=length(.m$samples), dimnames=list(.m$samples, .m$genes[.cols]))
+    } else {
     this_chr_expression <- read_chr_expression(chr_file, this_chr_keep, LNCRNA_READ)
 
     ## make this into a matrix of gene expression levels (genes are columns, samples are rows)
@@ -229,6 +307,7 @@ for(this_chr in sort(unique(top_lncrna_hits$V1))) {
     nonexpressed_genes <- apply(gene_expression_mat, 2, function(x) {all(x==0)})
 
     gene_expression_mat <- gene_expression_mat[,!nonexpressed_genes & !duplicated(colnames(gene_expression_mat)), drop=FALSE]
+    }
 
     for(lncrna in sort(unique(top_lncrna_hits$eqtl_gene_name[top_lncrna_hits$V1==this_chr]))) {
         if(lncrna %in% colnames(gene_expression_mat)) {
@@ -312,8 +391,91 @@ cor_with_p_cached <- function(x, rankM, use="all.obs") {
     p[p > 1] <- 1
     list(r=r, p=p)
 }
+## ---- section 4 from the precomputed matrices ----
+## The same correlations as the per-chromosome workers below, but all lncRNAs go through one cor() call per
+## slice of genes, so each matrix is read once and memory stays at a few hundred MB per worker.
+correlate_from_cache <- function(metas, expr_vectors, tissue_resids, hits, cores, slice=1000L) {
+    p_from_r <- function(r, n) {                     # same operations as cor_with_p
+        t <- (r * sqrt(n - 2)) / sqrt(1 - r^2)
+        p <- -2 * expm1(pt(abs(t), (n - 2), log.p=TRUE)); p[p > 1] <- 1; p
+    }
+    lncs <- names(expr_vectors)
+    ts_classes <- unique(hits$gtex_tissue_class)
+    ts_lncs <- lapply(setNames(ts_classes, ts_classes), function(cl)
+        intersect(unique(hits$eqtl_gene_name[hits$gtex_tissue_class==cl]), lncs))
+    X <- do.call(cbind, lapply(expr_vectors, function(v) v[,1])); Xrank <- apply(X, 2, rank)
+    sample_tissues <- metas[[1]]$sample_tissues
+    R <- do.call(cbind, lapply(expr_vectors, function(v) residuals(lm(v ~ sample_tissues))))
+    Rrank <- apply(R, 2, rank, na.last="keep")
+
+    tasks <- list()
+    for(chr in names(metas)) {
+        for(first in seq(1L, length(metas[[chr]]$genes), by=slice)) tasks[[length(tasks)+1L]] <- list(chr=chr, first=first)
+        tasks[[length(tasks)+1L]] <- list(chr=chr, first=NA)      # the tissue-specific part
+    }
+    res <- mclapply(tasks, function(task) {
+        m <- metas[[task$chr]]; n <- length(m$samples)
+        if(!is.na(task$first)) {
+            k <- min(slice, length(m$genes) - task$first + 1L)
+            pr <- pairwise_cor(X, cache_cols(m, "expr.f64", n, task$first, k))
+            sr <- cor(Xrank, cache_cols(m, "expr_rank.i16", n, task$first, k), use="all.obs", method="pearson")
+            return(list(pr, sr, p_from_r(pr, n), p_from_r(sr, n),
+                        cor(R, cache_cols(m, "resid.f64", m$n_resid, task$first, k), method="pearson"),
+                        cor(Rrank, cache_cols(m, "resid_rank.i16", m$n_resid, task$first, k), use="everything", method="pearson")))
+        }
+        out <- list()
+        for(cl in ts_classes) {
+            if(!length(ts_lncs[[cl]])) next
+            kl <- m$classes[[cl]]; nc <- length(kl$samples); g <- length(kl$genes)
+            if(is.null(kl)) stop("no precomputed data for tissue class ", cl)
+            V <- do.call(cbind, lapply(ts_lncs[[cl]], function(l) tissue_resids[[l]][[cl]][,1]))
+            pr <- pairwise_cor(V, cache_cols(m, sprintf("class%02d_resid.f64", kl$id), nc, 1L, g))
+            sr <- cor(apply(V, 2, rank), cache_cols(m, sprintf("class%02d_rank.i16", kl$id), nc, 1L, g), use="all.obs", method="pearson")
+            out[[cl]] <- list(pr, sr, p_from_r(pr, nc), p_from_r(sr, nc))
+        }
+        list(ts=out)
+    }, mc.cores=cores, mc.preschedule=FALSE)
+    bad <- which(vapply(res, function(x) is.null(x) || inherits(x, "try-error"), logical(1)))
+    if(length(bad) > 0)
+        stop("lncRNA worker(s) failed/killed for: ", paste(unique(vapply(tasks[bad], `[[`, "", "chr")), collapse=", "), ". First: ",
+             if(is.null(res[[bad[1]]])) "worker returned NULL (killed by signal, e.g. OOM)" else as.character(res[[bad[1]]]))
+    ## Put the pieces back as the tables the rbind()s below would have made, row names included: those
+    ## are gene names, made unique each time another block of genes was appended.
+    append_names <- function(have, more) if(is.null(have)) more else if(anyDuplicated(all <- c(have, more))) make.unique(all, sep="") else all
+    is_ts <- vapply(tasks, function(t) is.na(t$first), logical(1)); chr_of <- vapply(tasks, `[[`, "", "chr")
+    genes <- unlist(lapply(metas, `[[`, "genes"), use.names=FALSE)
+    chrs <- rep(names(metas), vapply(metas, function(m) length(m$genes), 1L))
+    rn <- NULL; for(m in metas) rn <- append_names(rn, m$genes)
+    col <- function(j, i) unlist(lapply(res[!is_ts], function(x) x[[j]][i,]), use.names=FALSE)
+    xt <- lapply(setNames(seq_along(lncs), lncs), function(i)
+        data.frame(chr=chrs, gene=genes, pearson_cor=col(1,i), spearman_cor=col(2,i), pearson_pval=col(3,i), spearman_pval=col(4,i),
+                   pearson_partial_cor=col(5,i), spearman_partial_cor=col(6,i), row.names=rn, stringsAsFactors=F))
+    ts <- list(); ts_res <- setNames(lapply(res[is_ts], `[[`, "ts"), chr_of[is_ts])
+    for(lnc in unique(unlist(ts_lncs, use.names=FALSE))) {
+        cls <- names(ts_lncs)[vapply(ts_lncs, function(v) lnc %in% v, logical(1))]
+        blocks <- list(); rn <- NULL
+        for(chr in names(metas)) {
+            chr_rn <- NULL
+            for(cl in cls) {
+                g <- metas[[chr]]$genes[metas[[chr]]$classes[[cl]]$genes]; i <- match(lnc, ts_lncs[[cl]]); v <- ts_res[[chr]][[cl]]
+                blocks[[length(blocks)+1L]] <- list(tissue_class=rep(cl, length(g)), chr=rep(chr, length(g)), gene=g, pearson_cor=v[[1]][i,],
+                    spearman_cor=v[[2]][i,], pearson_pval=v[[3]][i,], spearman_pval=v[[4]][i,])
+                chr_rn <- append_names(chr_rn, g)
+            }
+            rn <- append_names(rn, chr_rn)
+        }
+        cols <- lapply(setNames(nm=names(blocks[[1]])), function(nm) unlist(lapply(blocks, `[[`, nm), use.names=FALSE))
+        ts[[lnc]] <- data.frame(cols, row.names=rn, stringsAsFactors=F)
+    }
+    list(xt=xt, ts=ts)
+}
 {
 corr_start <- proc.time()
+if(!is.null(.cache) && length(lncrna_expression_vectors) > 0) {
+cat("Computing lncRNA correlations across", LNCRNA_CORES, "workers from precomputed GTEx data\n")
+.cr <- correlate_from_cache(.cache, lncrna_expression_vectors, lncrna_tissue_resids, top_lncrna_hits, LNCRNA_CORES)
+lncrna_correlation_dfs <- .cr$xt; tissue_spec_lncrna_correlation_dfs <- .cr$ts; rm(.cr)
+} else {
 ## NB: the GLOBAL lncrna_correlation_dfs / tissue_spec_lncrna_correlation_dfs are built by the
 ## deterministic combine AFTER the parallel region; each worker accumulates into LOCAL lists.
 .lncrna_chr_files <- sort(list.files(gtex_expr_dir, 'chr.*_gtex_expression.txt', full.names=T))
@@ -459,6 +621,7 @@ for(.cr in .lncrna_chr_results) {
     for(.l in names(.cr$xt)) lncrna_correlation_dfs[[.l]] <- rbind(lncrna_correlation_dfs[[.l]], .cr$xt[[.l]])
     for(.l in names(.cr$ts)) tissue_spec_lncrna_correlation_dfs[[.l]] <- rbind(tissue_spec_lncrna_correlation_dfs[[.l]], .cr$ts[[.l]])
 }
+}
 
 corr_time <- proc.time() - corr_start
  cat("Computing all expression correlations took", (corr_time)[['elapsed']], 'seconds\n')
@@ -487,7 +650,7 @@ for(lncrna in names(lncrna_correlation_dfs)) {
     lncrna_correlation_dfs[[lncrna]]$spearman_padj <- p.adjust(lncrna_correlation_dfs[[lncrna]]$spearman_pval, method="bonferroni")
 
     ## write out the table with full correlations, for posterity
-    write.table(lncrna_correlation_dfs[[lncrna]], 
+    write_full_table(lncrna_correlation_dfs[[lncrna]], 
                 paste0(outdir, '/full_correlation_tables/', lncrna, '_correlations.txt'),
                 quote=F, sep="\t", row.names=F, col.names=T)
 
@@ -665,7 +828,7 @@ write.table(all_lncrna_targets, paste0(outdir, '/tables/all_lncRNA_targets_', pe
 ## also write all the target genes together, for pathway analysis
 write.table(sort(unique(all_lncrna_targets$target_gene)), paste0(outdir, '/tables/all_lncRNA_genes_', pearson_thresh, '_pearson_', spearman_thresh, '_spearman_correlation_threshold.txt'), quote=F, sep="\t", row.names=F, col.names=F)
 ## save an Rdata file of the list of correlation DFs
-save(lncrna_correlation_dfs, file=paste0(outdir, '/full_correlation_tables/full_lncRNA_correlation_df_list.Rdata'))
+if(LNCRNA_FULL_TABLES == "on") save(lncrna_correlation_dfs, file=paste0(outdir, '/full_correlation_tables/full_lncRNA_correlation_df_list.Rdata'))
 
 ## now do the same analysis for the tissue-specific data
 tissue_spec_lncrna_targets <- data.frame(stringsAsFactors = FALSE)
@@ -685,7 +848,7 @@ for(lncrna in names(tissue_spec_lncrna_correlation_dfs)) {
     tissue_spec_lncrna_correlation_dfs[[lncrna]]$spearman_padj <- p.adjust(tissue_spec_lncrna_correlation_dfs[[lncrna]]$spearman_pval, method="bonferroni")
 
     ## write out the table with full correlations, for posterity
-    write.table(tissue_spec_lncrna_correlation_dfs[[lncrna]], 
+    write_full_table(tissue_spec_lncrna_correlation_dfs[[lncrna]], 
                 paste0(outdir, '/full_correlation_tables/', lncrna, '_tissue_specific_correlations.txt'),
                 quote=F, sep="\t", row.names=F, col.names=T)
 
@@ -806,7 +969,7 @@ cat(nrow(tissue_spec_lncrna_targets), "tissue-specific lncRNA correlations met t
 ## write out the full tissue class-speciifc target file
 if(nrow(tissue_spec_lncrna_targets) > 0) {
     write.table(tissue_spec_lncrna_targets, paste0(outdir, '/tables/tissue_class_specific_lncRNA_targets_', pearson_thresh, '_pearson_', spearman_thresh, '_spearman_correlation_threshold.txt'), quote=F, sep="\t", row.names=F, col.names=T)
-    save(tissue_spec_lncrna_correlation_dfs, file=paste0(outdir, '/full_correlation_tables/tissue_class_spec_lncRNA_correlation_df_list.Rdata'))
+    if(LNCRNA_FULL_TABLES == "on") save(tissue_spec_lncrna_correlation_dfs, file=paste0(outdir, '/full_correlation_tables/tissue_class_spec_lncRNA_correlation_df_list.Rdata'))
 
     ## also write out class-specific gene lists for ease of pathway analysis
     ## note that we know that the lncRNAs and target genes match up in terms of classes here
