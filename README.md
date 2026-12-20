@@ -40,13 +40,22 @@ Core R packages: `data.table ggplot2 cowplot gplots gtools plyr psych RColorBrew
 The pipeline reads its reference data from `/data` at runtime — it is **not** baked into the
 images. Two ways to obtain it:
 
-- **Base annotation data (public):** download the processed INFERNO annotations bundle,
-  `full_INFERNO_annotations.tar.gz`, linked from the
-  [INFERNO web server](https://inferno.lisanwanglab.org), and extract it (~55 GB). **As of December 2026 that
-  download link is broken (404).** Until it is back, please open an issue on this repository if you need the data.
+- **Public data bundle:** download `full_INFERNO_annotations.tar.gz` from
+  <https://inferno.lisanwanglab.org/full_INFERNO_annotations.tar.gz> (142 GB; it unpacks to about 366 GB).
+  Its SHA-256 checksum is at the same address with `.sha256` added:
+  ```bash
+  wget -c https://inferno.lisanwanglab.org/full_INFERNO_annotations.tar.gz \
+          https://inferno.lisanwanglab.org/full_INFERNO_annotations.tar.gz.sha256
+  sha256sum -c full_INFERNO_annotations.tar.gz.sha256
+  ```
+  This is the original INFERNO distribution. It holds the GTEx v6p data the advanced steps need:
+  `scripts/fetch-advanced-data.sh` extracts it into `advanced/` under the data root (set `TARBALL=`
+  if the file is not in the repo folder). Its base annotation sets use the original INFERNO folder
+  names rather than the layout below, and its 1000 Genomes files are phase 1 (populations AFR, AMR,
+  ASN, EUR), while this pipeline reads phase 3 files from `1000_genomes/phase3/`.
 - **From a host you control:** `scripts/fetch-data.sh` / `scripts/fetch-ibd-oracle.sh` rsync the
   config-referenced directories from a remote you set via `REMOTE=user@host`. The advanced GTEx
-  v6p reference (~110 GB total) must be sourced from GTEx separately.
+  v6p data comes from the bundle above.
 
 ```bash
 REMOTE=user@your-data-host bash scripts/fetch-data.sh   # rsync into /mnt/ssd1/inferno/data
