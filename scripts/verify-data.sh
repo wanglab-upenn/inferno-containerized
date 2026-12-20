@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/verify-data.sh — bulk-transfer-landed check (key files present).
 set -euo pipefail
-D=/mnt/ssd1/inferno/data
+D="${DATA:-/mnt/ssd1/inferno/data}"
 fail=0
 for p in \
   refgenomes/hg19/hg19_refseq_exons.sorted.bed \

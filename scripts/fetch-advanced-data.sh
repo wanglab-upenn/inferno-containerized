@@ -5,8 +5,9 @@
 # /data mount serves both. Expected footprint ~230 GB; the extract streams the 133 GB archive so it
 # takes a while.
 set -euo pipefail
-TARBALL=${TARBALL:-/home/otto/admin-wanglab/inferno-docker/full_INFERNO_annotations.tar.gz}
-DEST=${DEST:-/mnt/ssd1/inferno/data/advanced}
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TARBALL="${TARBALL:-$ROOT/full_INFERNO_annotations.tar.gz}"
+DEST="${DEST:-${DATA:-/mnt/ssd1/inferno/data}/advanced}"
 [ -f "$TARBALL" ] || { echo "FAIL: tarball not found at $TARBALL" >&2; exit 2; }
 mkdir -p "$DEST"
 

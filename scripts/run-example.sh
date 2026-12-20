@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # scripts/run-example.sh — run the SCZ2 example through inferno-pipeline.
 set -euo pipefail
-DATA=/mnt/ssd1/inferno/data
-IN=/home/otto/admin-wanglab/inferno-docker/_analysis/example/input.txt
-OUT=/home/otto/admin-wanglab/inferno-docker/_analysis/example/out
+DATA="${DATA:-/mnt/ssd1/inferno/data}"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+IN="$ROOT/examples/SCZ2_128_top_variants_INFERNO_input.no_chrX.txt"
+OUT="$ROOT/_analysis/example/out"
 rm -rf "$OUT"; mkdir -p "$OUT"
 # --user keeps output files host-owned (otto); HOME=/tmp keeps R/tools happy as a non-root uid.
 docker run --rm \

@@ -4,7 +4,7 @@
 # (scripts/reencode-gtex-one.sh) INSIDE inferno-advanced:dev (data dir mounted rw for this one-time prep),
 # in parallel, idempotently. See docs/superpowers/specs/2026-06-14-coloc-tier1-tabix-design.md
 set -euo pipefail
-ROOT=/home/otto/admin-wanglab/inferno-docker
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMG=inferno-advanced:dev
 ONE="$ROOT/scripts/reencode-gtex-one.sh"
 PARALLEL="${PARALLEL:-8}"

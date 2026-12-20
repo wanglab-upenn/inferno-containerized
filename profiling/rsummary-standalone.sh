@@ -5,8 +5,8 @@
 # pristine stage stays clean; byte-diffs analysis_results vs the golden when one is given.
 #   usage: rsummary-standalone.sh <staged-input-dir> <golden-dir|-> [cores] [rprof]
 set -euo pipefail
-ROOT=/home/otto/admin-wanglab/inferno-docker
-DATA=/mnt/ssd1/inferno/data
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DATA="${DATA:-/mnt/ssd1/inferno/data}"
 STAGE="${1:?usage: rsummary-standalone.sh <staged-input-dir> <golden-dir|-> [cores] [rprof]}"
 GOLDEN="${2:-}"
 CORES="${3:-1}"

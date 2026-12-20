@@ -3,8 +3,8 @@
 # Standalone spike: no production code, no coloc.abf, no oracle. See
 # docs/superpowers/specs/2026-06-14-coloc-dataplane-benchmark-design.md
 set -euo pipefail
-ROOT=/home/otto/admin-wanglab/inferno-docker
-DATA=/mnt/ssd1/inferno/data
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DATA="${DATA:-/mnt/ssd1/inferno/data}"
 GZ="$DATA/advanced/GTEx_v6p_all_data/Whole_Blood/Whole_Blood_Analysis.v6p.all_snpgene_pairs.chr1.txt.gz"
 TAGS="$ROOT/_analysis/example-ibd/european_60_top_IBD_SNPs_by_GWAS.txt"
 SCRATCH="$ROOT/_analysis/dataplane-bench"

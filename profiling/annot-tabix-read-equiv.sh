@@ -7,8 +7,8 @@
 #           == awk-overlap (start<=pos<=end) over the original bed (order-identical, sorted-corpus order).
 # Requires the siblings to exist (Task 6 re-encodes). See the Increment 2 spec.
 set -euo pipefail
-ROOT=/home/otto/admin-wanglab/inferno-docker
-DATA=/mnt/ssd1/inferno/data
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DATA="${DATA:-/mnt/ssd1/inferno/data}"
 IMG=inferno-advanced:dev
 TAGS="$ROOT/_analysis/example-ibd/equiv_top_snps.txt"   # the 4 scoped tags (written by annot-equiv-check.sh)
 GTEX_SG="$DATA/GTEx/single_cell_sig_eqtls_v6/sorted/Whole_Blood_Analysis.snpgenes"

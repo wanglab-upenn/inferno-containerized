@@ -2,7 +2,7 @@
 # scripts/fetch-data.sh — pull the config-referenced annotation data from prod.
 set -euo pipefail
 REMOTE="${REMOTE:?set REMOTE=user@your-data-host (the box holding /mnt/data)}"
-DEST=/mnt/ssd1/inferno/data
+DEST="${DATA:-/mnt/ssd1/inferno/data}"
 mkdir -p "$DEST"
 
 # (src under /mnt/data on prod : dest subpath) — preserves the layout the config expects

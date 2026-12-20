@@ -6,9 +6,9 @@
 #           outputs vs golden (byte, or canonical for flagged files); plots best-effort (set + nonzero).
 # Gates ANNOTATION text outputs; excludes parameters/, logs/, run.log (timestamped) and plots (*.png/*.pdf).
 set -euo pipefail
-ROOT=/home/otto/admin-wanglab/inferno-docker
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INDIR="$ROOT/_analysis/example-ibd"
-DATA=/mnt/ssd1/inferno/data
+DATA="${DATA:-/mnt/ssd1/inferno/data}"
 MODE="${1:?usage: annot-equiv-check.sh repro|check}"
 SCOPED="$INDIR/equiv_top_snps.txt"
 GOLDEN="$ROOT/_analysis/reference/advanced/annot_golden"

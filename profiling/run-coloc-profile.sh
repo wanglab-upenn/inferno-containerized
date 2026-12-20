@@ -16,13 +16,13 @@
 # parallel run instead (faster wall-clock, decompress_sec inflated by contention — the
 # decompress-vs-coloc ratio still holds, only more so).
 set -euo pipefail
-ROOT=/home/otto/admin-wanglab/inferno-docker
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INDIR="$ROOT/_analysis/example-ibd"
 OUT="$ROOT/_analysis/example-ibd/out-profile"
 INST="$ROOT/profiling/gtex_gwas_colocalization_analysis.instrumented.R"
 IMG_SCRIPT=/opt/inferno/code/INFERNO/src/gtex_gwas_colocalization_analysis.R
 PREFIX=IBD_60_European_GWAS
-DATA=/mnt/ssd1/inferno/data
+DATA="${DATA:-/mnt/ssd1/inferno/data}"
 CORES="${COLOC_CORES:-1}"
 
 [ -f "$INST" ] || { echo "FAIL: instrumented script not found at $INST"; exit 2; }

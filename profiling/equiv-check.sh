@@ -4,9 +4,9 @@
 #   Run 2 (candidate): bash profiling/equiv-check.sh check  # uses the (rebuilt) image -> diffs vs reference
 # Compares the per-gene coloc.abf summary files (the posteriors). Byte-identical = equivalent.
 set -euo pipefail
-ROOT=/home/otto/admin-wanglab/inferno-docker
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INDIR="$ROOT/_analysis/example-ibd"
-DATA=/mnt/ssd1/inferno/data
+DATA="${DATA:-/mnt/ssd1/inferno/data}"
 MODE="${1:?usage: equiv-check.sh golden|check}"
 SCOPED="$INDIR/equiv_top_snps.txt"
 GOLDEN="$ROOT/_analysis/reference/advanced/equiv_golden_summaries"

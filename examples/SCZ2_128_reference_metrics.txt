@@ -1,0 +1,6 @@
+5302 unique SNPs found by LD expansion
+Number of SNPs overlapping extended enhancer locus: 139 (.02621652 of total)
+Number of SNPs overlapping FactorBook TFBSs: 747 (.14089023 of total)
+Number of SNPs overlapping HOMER-predicted TFBSs: 2464 (.46473029 of total)
+Number of SNPs that are eQTLs by direct overlap: 3501 (.66031686 of total)
+Number of SNPs that overlap a roadmap chromHMM enhancer state: 2670 (.50358355 of total)

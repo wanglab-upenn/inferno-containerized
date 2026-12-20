@@ -9,9 +9,9 @@
 ## the per-(chr x tissue) nonexpressed-gene apply, or by the per-lncRNA residual lm?
 set -euo pipefail
 
-REPO=/home/otto/admin-wanglab/inferno-docker
-DATA_ROOT=/mnt/ssd1/inferno/data
-EXPR_DIR=/mnt/ssd1/inferno/data/advanced/GTEx_v6p_RNAseq
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DATA_ROOT="${DATA:-/mnt/ssd1/inferno/data}"
+EXPR_DIR="$DATA_ROOT/advanced/GTEx_v6p_RNAseq"
 COLOC_DIR=$REPO/_analysis/example-ibd/out/gtex_gwas_colocalization_analysis/tables
 PROF_SCRIPT=$REPO/profiling/lncRNA_gtex_correlation.prof3.R
 IMAGE=inferno-advanced:dev

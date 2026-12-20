@@ -8,7 +8,7 @@
 # the end) for the single-pass extraction; no INFERNO data is mutated. Artifacts land under _analysis/.
 set -euo pipefail
 REMOTE="${REMOTE:?set REMOTE=user@your-data-host (the box holding the IBD tarballs)}"
-ROOT=/home/otto/admin-wanglab/inferno-docker
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INDIR="$ROOT/_analysis/example-ibd"
 REFDIR="$ROOT/_analysis/reference/advanced"
 mkdir -p "$INDIR" "$REFDIR"

@@ -4,7 +4,7 @@
 #   homer <bedfile> <seqfile>        : re-encode the single combined HOMER bed+seq
 # Mirrors scripts/reencode-gtex-tabix.sh (in-image bgzip/tabix, idempotent, atomic).
 set -euo pipefail
-ROOT=/home/otto/admin-wanglab/inferno-docker
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMG=inferno-advanced:dev
 ONE="$ROOT/scripts/reencode-annot-one.sh"
 PARALLEL="${PARALLEL:-8}"; FORCE="${FORCE:-0}"

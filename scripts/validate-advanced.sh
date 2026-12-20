@@ -7,12 +7,12 @@
 # are robust to path/timestamp noise and to small posterior-probability float differences if the
 # oracle's coloc version differs slightly from ours. COLOC is the PRIMARY gate; lncRNA is SECONDARY.
 set -euo pipefail
-ROOT=/home/otto/admin-wanglab/inferno-docker
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INDIR="$ROOT/_analysis/example-ibd"
 REFDIR="$ROOT/_analysis/reference/advanced"
 OUT="$ROOT/_analysis/example-ibd/out"
 PREFIX=IBD_60_European_GWAS
-DATA=/mnt/ssd1/inferno/data
+DATA="${DATA:-/mnt/ssd1/inferno/data}"
 mkdir -p "$OUT"
 
 # ---- S4 preflight: do NOT start a multi-hour run if data/oracle are not staged ----

@@ -6,7 +6,7 @@
 # .tbi can be written next to the data.
 #   usage: index-1000g-tabix.sh [EUR|all]   (default EUR = the oracle population)
 set -euo pipefail
-DATA="${INFERNO_DATA:-/mnt/ssd1/inferno/data}"
+DATA="${DATA:-${INFERNO_DATA:-/mnt/ssd1/inferno/data}}"
 KGROOT="$DATA/1000_genomes/phase3/sorted_files"
 SEL="${1:-EUR}"
 [ -d "$KGROOT" ] || { echo "FAIL: 1000G dir missing: $KGROOT"; exit 2; }

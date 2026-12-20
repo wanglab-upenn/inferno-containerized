@@ -9,10 +9,9 @@
 # BOTH sides extracted from their logs/summaries. Our container writes to ext4, so our summary
 # file is complete; we still union it with our run log for robustness.
 set -euo pipefail
-ROOT=/home/otto/admin-wanglab/inferno-docker
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT="$ROOT/_analysis/example/out"
-REF="$ROOT/_analysis/reference"
-REF_SUMMARY="$REF/oracle_summary_lines.txt"
+REF_SUMMARY="$ROOT/examples/SCZ2_128_reference_metrics.txt"   # taken from the reference run's full pipeline log
 
 metric_re='([0-9]+ unique SNPs found by LD expansion|Number of [A-Za-z0-9 -]*: [0-9]+ \(\.[0-9]+ of total\))'
 extract() { grep -ahoE "$metric_re" "$@" 2>/dev/null | sort -u; }

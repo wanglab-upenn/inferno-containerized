@@ -1,5 +1,5 @@
 # pipeline/Dockerfile.advanced — inferno-advanced image (GTEx colocalization chain).
-# Layers on the FROZEN Phase-1 base; the base and inferno-website:dev are never rebuilt.
+# Layers on the FROZEN Phase-1 base; the base is never rebuilt.
 FROM inferno-pipeline:dev
 
 ENV DEBIAN_FRONTEND=noninteractive \

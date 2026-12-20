@@ -4,8 +4,8 @@
 # merge_intervals) and assert the tabix read == the zcat whole-file subset, byte+order identical.
 # Requires the .tbx siblings to exist (re-encode first). See the Tier-1 spec.
 set -euo pipefail
-ROOT=/home/otto/admin-wanglab/inferno-docker
-DATA=/mnt/ssd1/inferno/data
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DATA="${DATA:-/mnt/ssd1/inferno/data}"
 TAGS="$ROOT/_analysis/example-ibd/european_60_top_IBD_SNPs_by_GWAS.txt"
 IMG=inferno-advanced:dev
 GDIR=advanced/GTEx_v6p_all_data

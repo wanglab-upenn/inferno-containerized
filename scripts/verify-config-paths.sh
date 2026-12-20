@@ -2,7 +2,7 @@
 # scripts/verify-config-paths.sh — authoritative check: every file/dir path in the rendered
 # config resolves on the host data root (the dir that mounts to /data in the container).
 set -euo pipefail
-D=/mnt/ssd1/inferno/data
+D="${DATA:-/mnt/ssd1/inferno/data}"
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 rendered=$(INFERNO_DATA="$D" KG_POP=EUR LD_THRESH=0.7 LD_AREA=500000 \
            envsubst '${INFERNO_DATA} ${KG_POP} ${LD_THRESH} ${LD_AREA}' \

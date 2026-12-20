@@ -4,8 +4,7 @@
 
 Reproducible, version-pinned Docker images that run the **INFERNO** pipeline — *INFERring
 the molecular mechanisms of NOncoding genetic variants* (Amlie-Wolf et al., *Nucleic Acids
-Research*, 2018) — for annotating noncoding GWAS variants and serving its website, with the
-historical command-injection vulnerabilities fixed.
+Research*, 2018) — for annotating noncoding GWAS variants.
 
 This repository (a) **faithfully freezes** the published pipeline in a reproducible container
 (exact toolchain + data layout, validated bit-for-bit against the reference outputs) and
@@ -18,7 +17,6 @@ published results to the byte. See **Performance** below.
 | Image | Built on | Purpose |
 |---|---|---|
 | `inferno-pipeline:dev` | `ubuntu:18.04` (pinned digest) | the reproducibility artifact — runs the core pipeline |
-| `inferno-website:dev` | `FROM inferno-pipeline:dev` | Apache/PHP site + safe job submission |
 | `inferno-advanced:dev` | `FROM inferno-pipeline:dev` | advanced steps — GTEx COLOC → lncRNA → pathway; see below |
 
 Annotation data is **not** baked into the image; it is mounted at `/data` at runtime.
@@ -44,7 +42,8 @@ images. Two ways to obtain it:
 
 - **Base annotation data (public):** download the processed INFERNO annotations bundle,
   `full_INFERNO_annotations.tar.gz`, linked from the
-  [INFERNO web server](https://inferno.lisanwanglab.org), and extract it (~55 GB).
+  [INFERNO web server](https://inferno.lisanwanglab.org), and extract it (~55 GB). **As of December 2026 that
+  download link is broken (404).** Until it is back, please open an issue on this repository if you need the data.
 - **From a host you control:** `scripts/fetch-data.sh` / `scripts/fetch-ibd-oracle.sh` rsync the
   config-referenced directories from a remote you set via `REMOTE=user@host`. The advanced GTEx
   v6p reference (~110 GB total) must be sourced from GTEx separately.
@@ -53,6 +52,9 @@ images. Two ways to obtain it:
 REMOTE=user@your-data-host bash scripts/fetch-data.sh   # rsync into /mnt/ssd1/inferno/data
 bash scripts/verify-data.sh                             # key files present
 ```
+The scripts look for the data in `/mnt/ssd1/inferno/data`. If yours is elsewhere, run
+`export DATA=/path/to/data` first, and use that path in the `docker run` commands below.
+
 Expected layout (under the data root): `HOMER_motifs`, `GTEx`, `1000_genomes`, `roadmap`,
 `targetscan`, `factorbook`, `FANTOM5`, `refgenomes`, `INFERNO/input` (rsID DB).
 
@@ -60,13 +62,12 @@ Expected layout (under the data root): `HOMER_motifs`, `GTEx`, `1000_genomes`, `
 
 ```bash
 docker build -t inferno-pipeline:dev pipeline      # base/reproducibility image
-docker build -t inferno-website:dev  website       # FROM inferno-pipeline:dev
 ```
 
 ## 3. Run the pipeline (CLI)
 
 ```bash
-bash scripts/run-example.sh        # runs the default SCZ2_128 example, output in _analysis/example/out
+bash scripts/run-example.sh        # runs examples/SCZ2_128_top_variants…, output in _analysis/example/out
 bash scripts/verify-config-paths.sh # (optional) assert every rendered-config path resolves
 ```
 Direct invocation:
@@ -83,19 +84,18 @@ The entrypoint renders the config from `INFERNO_DATA`/`KG_POP`/`LD_THRESH`/`LD_A
 ## 4. Validate against the reference
 
 ```bash
-bash scripts/validate.sh           # compares our run's metric lines to the oracle's
+bash scripts/validate.sh           # compares that run's counts to examples/SCZ2_128_reference_metrics.txt
 ```
 See **Validation notes** below.
 
-## 5. Run the website
+## 5. Website
 
-```bash
-docker run --rm -d --name inferno-web -p 8080:80 \
-  -v /mnt/ssd1/inferno/data:/data:ro inferno-website:dev
-# http://localhost:8080/   (informational site + job-submission form)
-bash scripts/test-website-submit.sh         # injection + form tests (fast)
-RUN_FULL=1 bash scripts/test-website-submit.sh   # also drives one real submission (slow)
-```
+Documentation and example results are on the live site: <https://inferno.lisanwanglab.org>.
+
+**If you run the website image from v1.0.0 or v1.1.0, take it offline.** It uses PHP 7.2, which is no longer
+supported. The critical PHP2Shell flaws (CVE-2026-109618, CVE-2026-109619), which let an attacker run code on the
+server without logging in, are fixed only in PHP 8.2 and later. The website was removed from this repository in
+v1.1.1 for that reason. The pipeline images do not use PHP.
 
 ## Validation notes
 
@@ -107,22 +107,15 @@ LD-expansion SNP count and per-annotation overlap counts), which are path/run-id
 > **truncated to one line**. On the reference system that file is written onto a **goofys S3 mount** with
 > `tee -a`, and goofys does not support append (`Operation not supported`), so only the first
 > metric persisted there. The complete reference set survives in the oracle's
-> `*_full_pipeline_log.txt`; `scripts/validate.sh` reads from there. Our container writes to
+> `*_full_pipeline_log.txt`; `examples/SCZ2_128_reference_metrics.txt`, which `scripts/validate.sh` reads, was
+> taken from there. Our container writes to
 > ext4, so our summary file is complete.
-
-## Security fixes (website)
-
-The three historical command-injection vectors are fixed in `website/html/analyze_top_snps.php`:
-`1kg_pop` (sed) → whitelist `{EUR,AFR,AMR,SAS,EAS}`; `rsIDs` (bash) → `^rs[0-9]+$` validation +
-`escapeshellarg`; `file_upload` (arbitrary `copy`) → `default_inputs/` whitelist + realpath
-containment. `outprefix` and uploaded filenames are charset-constrained; all shell arguments are
-`escapeshellarg`'d; the pipeline runs via the containerized entrypoint (no `sed`-built config).
 
 ## Advanced steps
 
 `inferno-advanced:dev` (`FROM inferno-pipeline:dev`) adds INFERNO's GTEx colocalization chain —
 **COLOC → lncRNA correlation → pathway** — gated behind `--run_*` flags that require GWAS summary
-statistics. The base and `inferno-website:dev` images are **never rebuilt**.
+statistics. The base image is **never rebuilt**.
 
 | Adds | |
 |---|---|
@@ -133,9 +126,13 @@ statistics. The base and `inferno-website:dev` images are **never rebuilt**.
 ```bash
 docker build -t inferno-advanced:dev -f pipeline/Dockerfile.advanced pipeline
 bash scripts/fetch-advanced-data.sh                 # extract GTEx coloc/RNA-seq subtrees -> /data/advanced
-bash scripts/fetch-ibd-oracle.sh                    # stage IBD inputs + published oracle
+bash scripts/fetch-ibd-oracle.sh                    # stage IBD inputs + published oracle (needs REMOTE, see below)
 COLOC_CORES=8 bash scripts/validate-advanced.sh     # run COLOC+lncRNA, diff vs oracle
 ```
+
+The same IBD inputs (370 MB) and published output (24 GB) can be downloaded from
+<https://inferno.lisanwanglab.org/annotations/>: put the inputs in `_analysis/example-ibd/` and the two
+`…all_top_genes.0.5_thresh.txt` / `all_lncRNA_genes_…txt` result tables in `_analysis/reference/advanced/`.
 
 **Validation.** Both gates reproduce the published IBD oracle **exactly** — COLOC **202** colocalized
 genes (primary), lncRNA **4750** target genes (secondary) — using float-free hit-set comparison.
@@ -463,15 +460,13 @@ colocalized genes and 4,750 lncRNA targets do not change.
 - **MetaXcan** and **LDSC** — external Python 2 tools; planned as modern Py3 / `uv` forks in their
   own layers.
 - **Pathway runtime** — see the WebGestaltR-vs-live-API note above.
-- Large website download artifacts (e.g. `scz2.snp.results.1kg_annotations.txt.gz`) are served
-  separately, not baked into the image.
 
 ## License & attribution
 
 This repository is released under the **MIT License** (see `LICENSE`). It packages and extends
 **INFERNO**, which is itself MIT-licensed (© University of Pennsylvania; upstream notice retained
-at `pipeline/vendor/inferno-code/LICENSE.md`). Vendored third-party components — `bedtools`,
-`plink`, and the PHP libraries under `website/html/vendor/` — retain their own licenses.
+at `pipeline/vendor/inferno-code/LICENSE.md`). The vendored `bedtools` and `plink` retain
+their own licenses.
 
 Upstream INFERNO: <https://bitbucket.org/wanglab-upenn/INFERNO>
 

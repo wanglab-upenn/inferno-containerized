@@ -19,12 +19,12 @@ set -euo pipefail
 CHRS="${CHRS:-chr21 chr22}"
 
 ## ---- host paths ----
-REPO=/home/otto/admin-wanglab/inferno-docker
-DATA_ROOT=/mnt/ssd1/inferno/data
-REAL_EXPR_DIR=/mnt/ssd1/inferno/data/advanced/GTEx_v6p_RNAseq
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DATA_ROOT="${DATA:-/mnt/ssd1/inferno/data}"
+REAL_EXPR_DIR="$DATA_ROOT/advanced/GTEx_v6p_RNAseq"
 COLOC_TABLES_DIR=$REPO/_analysis/example-ibd/out/gtex_gwas_colocalization_analysis/tables
 COLOC_SRC=$COLOC_TABLES_DIR/IBD_60_European_GWAS_gtex_coloc_summaries.txt
-GENCODE=/mnt/ssd1/inferno/data/advanced/hg19_reference/gencode.v19.long_noncoding_RNAs.gtf
+GENCODE="$DATA_ROOT/advanced/hg19_reference/gencode.v19.long_noncoding_RNAs.gtf"
 INSTR_SCRIPT=$REPO/profiling/lncRNA_gtex_correlation.instrumented.R
 
 WORK=$REPO/_analysis/lncrna-profile

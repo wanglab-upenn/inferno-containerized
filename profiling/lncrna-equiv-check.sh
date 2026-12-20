@@ -5,7 +5,7 @@
 # Scoped to chr21+chr22 (via run-lncrna-profile.sh's scoping) so it finishes in minutes.
 # Compares the per-lncRNA correlation tables (incl. the p-value columns). Byte-identical = equivalent.
 set -euo pipefail
-ROOT=/home/otto/admin-wanglab/inferno-docker
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODE="${1:?usage: lncrna-equiv-check.sh golden|check}"
 WORK=$ROOT/_analysis/lncrna-profile
 OUTTAB=$WORK/out/gtex_lncRNA_correlation_analysis            # produced by run-lncrna-profile.sh
