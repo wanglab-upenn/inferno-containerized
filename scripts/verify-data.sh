@@ -20,10 +20,12 @@ for p in \
   HOMER_motifs/homer.sorted.KnownMotifs.hg19.sequence.txt \
   HOMER_motifs/custom.motifs \
   targetscan/targetscan_7.1/all_predictions/sorted_bed_files \
-  1000_genomes/phase3 \
-  INFERNO/input/all_1kg_phase3_snps.hg19.txt.gz ; do
+  1000_genomes/phase3/sorted_files/EUR/22_EUR_SNP_biallelic.no_monomorphic.vcf.gz.tbi ; do
   if [ -e "$D/$p" ]; then echo "OK   $p"; else echo "MISS $p"; fail=1; fi
 done
+# only the old website's rsID lookup reads this one, and the public bundle does not hold it
+p=INFERNO/input/all_1kg_phase3_snps.hg19.txt.gz
+if [ -e "$D/$p" ]; then echo "OK   $p"; else echo "SKIP $p (optional: only the website's rsID lookup uses it)"; fi
 # the four HOMER/factorbook entries above are deliberately NON-.gz (code reads them with plain open());
 # assert no stray .gz twin exists that a stale config might pick up
 for g in HOMER_motifs/homer.sorted.KnownMotifs.hg19.bed factorbook/wgEncodeRegTfbsClusteredWithCellsV3.sorted.bed ; do

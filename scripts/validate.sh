@@ -14,8 +14,9 @@ OUT="$ROOT/_analysis/example/out"
 REF_SUMMARY="$ROOT/examples/SCZ2_128_reference_metrics.txt"   # taken from the reference run's full pipeline log
 
 metric_re='([0-9]+ unique SNPs found by LD expansion|Number of [A-Za-z0-9 -]*: [0-9]+ \(\.[0-9]+ of total\))'
-extract() { grep -ahoE "$metric_re" "$@" 2>/dev/null | sort -u; }
+extract() { { grep -ahoE "$metric_re" "$@" 2>/dev/null || true; } | sort -u; }
 
+[ -d "$OUT" ] || { echo "FAIL: no run output in $OUT; run scripts/run-example.sh first"; exit 2; }
 mine_summary=$(find "$OUT" -name '*annotation_overlap_summary*' 2>/dev/null | head -1)
 echo "our summary file: ${mine_summary:-<none>}"
 echo "oracle metrics:   $REF_SUMMARY"

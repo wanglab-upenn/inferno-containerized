@@ -37,6 +37,11 @@ Core R packages: `data.table ggplot2 cowplot gplots gtools plyr psych RColorBrew
 
 ## 1. Stage the reference data (once)
 
+**Genome build: hg19 (GRCh37) only.** Every reference set (1000 Genomes phase 3, GTEx v6p, Roadmap,
+FANTOM5, HOMER, FactorBook, TargetScan) uses hg19 coordinates, so GWAS positions must be hg19 too. Convert
+hg38 summary statistics first (for example with UCSC `liftOver` and the `hg38ToHg19` chain); positions from
+an hg38 file would point at the wrong variants without any error.
+
 The pipeline reads its reference data from `/data` at runtime — it is **not** baked into the
 images. Two ways to obtain it:
 
@@ -48,11 +53,16 @@ images. Two ways to obtain it:
           https://inferno.lisanwanglab.org/full_INFERNO_annotations.tar.gz.sha256
   sha256sum -c full_INFERNO_annotations.tar.gz.sha256
   ```
-  This is the original INFERNO distribution. It holds the GTEx v6p data the advanced steps need:
-  `scripts/fetch-advanced-data.sh` extracts it into `advanced/` under the data root (set `TARBALL=`
-  if the file is not in the repo folder). Its base annotation sets use the original INFERNO folder
-  names rather than the layout below, and its 1000 Genomes files are phase 1 (populations AFR, AMR,
-  ASN, EUR), while this pipeline reads phase 3 files from `1000_genomes/phase3/`.
+  This is the original INFERNO distribution: it uses the original folder names, and its 1000 Genomes
+  files are phase 1, while this pipeline reads phase 3. `scripts/stage-bundle-data.sh` turns it into
+  the layout this pipeline reads, then builds the phase 3 files from the public 1000 Genomes release
+  (`scripts/build-1000g-phase3.sh`, about 15.5 GB of downloads):
+  ```bash
+  DATA=/path/to/data TARBALL=/path/to/full_INFERNO_annotations.tar.gz bash scripts/stage-bundle-data.sh
+  ```
+  It needs about 175 GB (60 GB with `ADVANCED=0`, which skips the GTEx data only the advanced steps
+  read). Set `DATA=` to the same folder when you run the pipeline. `scripts/fetch-advanced-data.sh`
+  extracts just the advanced-step GTEx data, if you have the base data already.
 - **From a host you control:** `scripts/fetch-data.sh` / `scripts/fetch-ibd-oracle.sh` rsync the
   config-referenced directories from a remote you set via `REMOTE=user@host`. The advanced GTEx
   v6p data comes from the bundle above.
