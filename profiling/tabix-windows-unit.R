@@ -1,8 +1,8 @@
 #!/usr/bin/env Rscript
 ## profiling/tabix-windows-unit.R — fast in-image invariants for the COLOC Tier-1 tabix read path.
 ## Mirrors the pure helpers in gtex_gwas_colocalization_analysis.R (merge_intervals, the ±500kb window
-## math, tbx_path derivation, COLOC_READ mode selection). The aggregated equiv-check and
-## profiling/tabix-read-equiv.sh are the integration proofs that production actually matches. Exit 1 on fail.
+## math, tbx_path derivation, COLOC_READ mode selection incl. bin). The aggregated equiv-check,
+## profiling/tabix-read-equiv.sh and profiling/coloc-bin-equiv.R are the integration proofs that production actually matches. Exit 1 on fail.
 ok <- function(cond, msg){ if(!isTRUE(cond)){ cat("FAIL:", msg, "\n"); quit(save="no", status=1) }; cat("ok:", msg, "\n") }
 
 ## ---- mirror of merge_intervals ----
@@ -37,8 +37,10 @@ ok(tbx_of("/d/Whole_Blood/Whole_Blood_Analysis.v6p.all_snpgene_pairs.chr1.txt.gz
    "/d/Whole_Blood/Whole_Blood_Analysis.v6p.all_snpgene_pairs.chr1.txt.tbx.gz", "tbx sibling path derivation")
 
 ## ---- COLOC_READ mode selection (mirror of read_eqtl_for_task's decision) ----
-select <- function(mode, exists){ if(!nzchar(mode)) mode <- "auto"
+select <- function(mode, exists, bin=FALSE){ if(!nzchar(mode)) mode <- "auto"
     if(mode=="tabix" && !exists) return("stop")
+    if(mode=="bin" && !bin) return("stop")
+    if(mode=="bin" || (mode=="auto" && bin)) return("bin")
     if(mode=="tabix" || (mode=="auto" && exists)) return("tabix") else return("zcat") }
 ok(select("auto", TRUE)=="tabix",  "auto + sibling present -> tabix")
 ok(select("auto", FALSE)=="zcat",  "auto + sibling absent -> zcat fallback")
@@ -46,5 +48,9 @@ ok(select("",    TRUE)=="tabix",   "empty COLOC_READ treated as auto")
 ok(select("zcat", TRUE)=="zcat",   "zcat forced even when sibling present")
 ok(select("tabix", TRUE)=="tabix", "tabix forced when present")
 ok(select("tabix", FALSE)=="stop", "tabix forced but absent -> stop (fail loud)")
+ok(select("auto", TRUE, bin=TRUE)=="bin",   "auto + pre-parsed .txt.bin present -> bin")
+ok(select("tabix", TRUE, bin=TRUE)=="tabix", "tabix forced even when .txt.bin present")
+ok(select("bin", TRUE, bin=FALSE)=="stop",   "bin forced but absent -> stop (fail loud)")
+ok(select("bin", FALSE, bin=TRUE)=="bin",    "bin needs no tabix sibling")
 
 cat("ALL TABIX-WINDOWS UNIT INVARIANTS PASS\n")

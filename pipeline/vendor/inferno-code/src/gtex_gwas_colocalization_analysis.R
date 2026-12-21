@@ -308,19 +308,65 @@ merge_intervals <- function(bare_chr, starts, ends) {
     c(out, paste0(bare_chr, ":", ms, "-", me))
 }
 
-## read_eqtl_for_task: the ONLY read-path change. COLOC_READ=auto|tabix|zcat selects the source.
-## auto: tabix iff the .tbx sibling exists, else the verbatim zcat whole-file read (deployed behavior
-## unchanged until re-encoded). The tabix branch reads the 8-col re-encode (prepended bare-chr,pos) over
-## the merged windows and drops the 2 prepended cols -> a 6-col eqtl_dt byte-identical (schema, values,
-## order) to the zcat read subset to those windows. Downstream is unchanged.
+## COLOC_READ=bin: the pre-parsed copy of a GTEx file (scripts/build-gtex-coloc-bin.sh writes it next to the
+## .txt.tbx.gz as .txt.bin). Per 250 kb block of positions: a gzip'd serialize() of list(pos, gene, variant,
+## pval) in FILE ORDER (gene and variant as factors, pval the double fread parsed from the text), then a
+## block index, then a 24-byte trailer (magic, index offset, index length). It keeps ONLY the three columns
+## COLOC reads -- gene_id, variant_id, pval_nominal -- so tss_distance, slope and slope_se come back NA
+## (nothing downstream reads them: grep before you start to). Rows equal the tabix read's: a row is kept
+## when start <= pos <= end (tabix -s1 -b2 -e2 on the 1-based region), regions in the given (ascending,
+## disjoint) order, rows in file order. profiling/coloc-bin-equiv.R checks that against tabix.
+GTEX_BIN_MAGIC <- "GTXCBIN1"
+read_gtex_bin_index <- function(con) {
+    seek(con, -24, origin="end")
+    if(rawToChar(readBin(con, "raw", 8L)) != GTEX_BIN_MAGIC) stop("not a pre-parsed GTEx file (bad trailer)")
+    at <- readBin(con, "double", 2L, size=8L, endian="little")
+    seek(con, at[1]); unserialize(memDecompress(readBin(con, "raw", at[2]), "gzip"))
+}
+read_eqtl_bin <- function(bin_path, regions, hdr) {
+    con <- file(bin_path, "rb"); on.exit(close(con))
+    idx <- read_gtex_bin_index(con)
+    G <- list(); V <- list(); P <- list(); last_k <- 0L; b <- NULL
+    for(rg in regions) {
+        if(sub(":.*", "", rg) != idx$chr) stop("region ", rg, " is not on chromosome ", idx$chr, " of ", bin_path)
+        se <- as.numeric(strsplit(sub("^[^:]*:", "", rg), "-", fixed=TRUE)[[1]])
+        for(k in which(idx$last >= se[1] & idx$first <= se[2])) {
+            ## regions ascend, so a block two regions share is always the one decoded last
+            if(k != last_k) { seek(con, idx$off[k]); b <- unserialize(memDecompress(readBin(con, "raw", idx$len[k]), "gzip")); last_k <- k }
+            keep <- b$pos >= se[1] & b$pos <= se[2]
+            if(!any(keep)) next
+            n <- length(G) + 1L
+            G[[n]] <- as.character(b$gene[keep]); V[[n]] <- as.character(b$variant[keep]); P[[n]] <- b$pval[keep]
+        }
+    }
+    if(length(G) == 0L) return(NULL)
+    dt <- data.table(unlist(G, use.names=FALSE), unlist(V, use.names=FALSE), NA_real_,
+                     unlist(P, use.names=FALSE), NA_real_, NA_real_)
+    setnames(dt, hdr); dt[]
+}
+
+## read_eqtl_for_task: the ONLY read-path change. COLOC_READ=auto|bin|tabix|zcat selects the source.
+## auto: the pre-parsed .txt.bin if it exists, else tabix iff the .tbx sibling exists, else the verbatim
+## zcat whole-file read (deployed behavior unchanged until re-encoded). The tabix branch reads the 8-col
+## re-encode (prepended bare-chr,pos) over the merged windows and drops the 2 prepended cols -> a 6-col
+## eqtl_dt byte-identical (schema, values, order) to the zcat read subset to those windows. The bin branch
+## returns the same rows with the three unused columns NA. Downstream is unchanged.
 read_eqtl_for_task <- function(gtex_file, regions, hdr) {
     tbx_path <- sub("\\.txt\\.gz$", ".txt.tbx.gz", gtex_file)
-    mode <- Sys.getenv("COLOC_READ", "auto"); if(!nzchar(mode)) mode <- "auto"
+    bin_path <- sub("\\.txt\\.gz$", ".txt.bin", gtex_file)
+    mode <- COLOC_READ
     if(mode == "tabix" && !file.exists(tbx_path))
         stop("COLOC_READ=tabix but tabix sibling missing: ", tbx_path)
-    use_tabix <- mode == "tabix" || (mode == "auto" && file.exists(tbx_path))
+    if(mode == "bin" && !file.exists(bin_path))
+        stop("COLOC_READ=bin but the pre-parsed file is missing: ", bin_path)
     empty_dt <- function() data.table(gene_id=character(), variant_id=character(),
         tss_distance=numeric(), pval_nominal=numeric(), slope=numeric(), slope_se=numeric())
+    if(mode == "bin" || (mode == "auto" && file.exists(bin_path))) {
+        if(length(regions) == 0L) return(empty_dt())
+        dt <- read_eqtl_bin(bin_path, regions, hdr)
+        return(if(is.null(dt)) empty_dt() else dt)
+    }
+    use_tabix <- mode == "tabix" || (mode == "auto" && file.exists(tbx_path))
     if(!use_tabix)
         return(fread(cmd=paste0("zcat ", gtex_file), header=FALSE, sep="\t", col.names=hdr,
                      colClasses=c("character","character","numeric","numeric","numeric","numeric")))
@@ -338,6 +384,9 @@ read_eqtl_for_task <- function(gtex_file, regions, hdr) {
 ## colocalized pair (and anything unusual) to the classic code, so detailed files come from coloc itself.
 ## Byte-exact by construction: element-wise arithmetic is written operation-for-operation, and sums run in
 ## the row order merge() produces (coloc names SNPs "SNP.<i>" and merge sorts those names as text).
+COLOC_READ <- Sys.getenv("COLOC_READ", unset="auto"); if(!nzchar(COLOC_READ)) COLOC_READ <- "auto"
+if(!(COLOC_READ %in% c("auto", "bin", "tabix", "zcat")))
+    stop("COLOC_READ must be 'auto', 'bin', 'tabix' or 'zcat', got: '", COLOC_READ, "'")
 COLOC_ABF <- Sys.getenv("COLOC_ABF", unset="fast"); if(!nzchar(COLOC_ABF)) COLOC_ABF <- "fast"
 if(!(COLOC_ABF %in% c("fast", "classic")))
     stop("COLOC_ABF must be 'fast' or 'classic', got: '", COLOC_ABF, "'")
@@ -562,7 +611,8 @@ if(COLOC_TRIM == "auto") { rm(.gwas_by_chr); gc() }
                 }
             }
             ## --- read_eqtl: all rows for those genes, IN FILE ORDER (plain logical subset) ---
-            all_eqtl_data <- as.data.frame(eqtl_dt[data.table::`%chin%`(gids, all_genes)])
+            ## setDF converts the fresh subset in place: identical() to as.data.frame(), without its full copy
+            all_eqtl_data <- setDF(eqtl_dt[data.table::`%chin%`(gids, all_genes)])
             ## Lever 2: coerce the 3 numeric cols ONCE per tag (was per-gene; as.numeric is element-wise
             ## and idempotent) and split by gene ONCE (was a per-gene full re-scan, 21% of worker CPU).
             ## Byte-exact: same values, same rows, same order fed to coloc.abf.

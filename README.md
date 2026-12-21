@@ -145,6 +145,8 @@ statistics. The base image is **never rebuilt**.
 ```bash
 docker build -t inferno-advanced:dev -f pipeline/Dockerfile.advanced pipeline
 bash scripts/fetch-advanced-data.sh                 # extract GTEx coloc/RNA-seq subtrees -> /data/advanced
+bash scripts/reencode-gtex-tabix.sh /mnt/ssd1/inferno/data/advanced/GTEx_v6p_all_data   # optional: faster reads (+127 GB)
+bash scripts/build-gtex-coloc-bin.sh /mnt/ssd1/inferno/data/advanced/GTEx_v6p_all_data  # optional, after it: fastest (+38 GB)
 bash scripts/fetch-ibd-oracle.sh                    # stage IBD inputs + published oracle (needs REMOTE, see below)
 COLOC_CORES=8 bash scripts/validate-advanced.sh     # run COLOC+lncRNA, diff vs oracle
 ```
@@ -273,6 +275,17 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e OPENBLAS_NUM_THREADS=
   --entrypoint Rscript inferno-advanced:dev /s/build-lncrna-cache.R /data/advanced/GTEx_v6p_RNAseq \
   /data/advanced/single_files/GTEx_Data_V6_Annotations_SampleAttributesDS.txt /data/GTEx/gtex_classes.txt /cache 8
 ```
+
+**Pre-parsed GTEx data (v1.1.2).** Turning GTEx text into numbers was 42% of the colocalization step's CPU
+time, in every run, although the data never changes. `scripts/build-gtex-coloc-bin.sh` (after
+`scripts/reencode-gtex-tabix.sh`) writes a `.txt.bin` next to each `.txt.tbx.gz`: the gene, variant and p-value
+columns, already parsed, in 250 kb blocks (38 GB for all 1,012 files, 30% of the tabix files). `COLOC_READ=bin`
+reads them and stops if one is missing; `auto`, the default, uses them when present. The columns nothing reads
+(`tss_distance`, `slope`, `slope_se`) are not stored. Same rows as the tabix read, checked by
+`profiling/coloc-bin-equiv.R` (69 files, 1,449 window sets, 693 M rows identical) and end to end: all 709
+colocalization tables byte-identical. The full IBD job on a 2-vCPU, 16 GB machine went from 21.6 to
+**19.1 minutes** (colocalization 871 s to 724 s) with every result row unchanged. Details:
+`profiling/coloc-bin-findings.md`.
 
 **lncRNA correlation (Tier-0 shipped).** With COLOC down to ~30 min, the lncRNA step became the new
 long-pole. Profiling (`profiling/run-lncrna-profile.sh`) found §4 — the correlation loop — was **~95%**
